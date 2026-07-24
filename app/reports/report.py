@@ -83,6 +83,9 @@ class RemediationReport:
     overall_status:    str             # PASS | FAIL | DRY_RUN | PARTIAL
     findings:          list[FindingRecord] = field(default_factory=list)
     notes:             list[str]       = field(default_factory=list)
+    # Phase 9 additions
+    metrics:           Optional[dict]  = None   # RunMetrics.as_dict()
+    trend_delta:       Optional[dict]  = None   # TrendDelta.as_dict()
 
 
 # ---------------------------------------------------------------------------
@@ -104,6 +107,8 @@ class ReportGenerator:
         self,
         agent_report: AgentRunReport,
         verifications: Optional[list[VerificationResult]] = None,
+        metrics: Optional[object] = None,    # RunMetrics (avoid circular import)
+        trend_delta: Optional[object] = None, # TrendDelta
     ) -> RemediationReport:
         """
         Build a RemediationReport from an AgentRunReport and optional
@@ -112,6 +117,8 @@ class ReportGenerator:
         Args:
             agent_report:  Output of VulnFixAgent.run().
             verifications: Output of RemediationVerifier.verify_batch().
+            metrics:       Optional RunMetrics (Phase 9).
+            trend_delta:   Optional TrendDelta (Phase 9).
 
         Returns:
             A RemediationReport ready to serialize.
@@ -194,6 +201,8 @@ class ReportGenerator:
             overall_status=overall,
             findings=findings,
             notes=notes,
+            metrics=metrics.as_dict() if metrics else None,
+            trend_delta=trend_delta.as_dict() if trend_delta else None,
         )
 
     # ------------------------------------------------------------------ #
@@ -238,8 +247,10 @@ class ReportGenerator:
                 "total_failed":      report.total_failed,
                 "total_rolled_back": report.total_rolled_back,
             },
-            "notes":    report.notes,
-            "findings": report.findings,
+            "metrics":     report.metrics,
+            "trend_delta": report.trend_delta,
+            "notes":       report.notes,
+            "findings":    report.findings,
         }
         return json.dumps(data, indent=indent, default=_serial)
 
@@ -281,6 +292,40 @@ class ReportGenerator:
             for note in report.notes:
                 lines.append(f"> NOTE: {note}")
             lines.append("")
+
+        # Phase 9: Metrics table
+        if report.metrics:
+            from app.reports.metrics import RunMetrics
+            # Reconstruct a RunMetrics to use its as_markdown_table() method
+            m = report.metrics
+            rm = RunMetrics(
+                total_findings=m.get("total_findings", 0),
+                total_executed=m.get("total_executed", 0),
+                fix_rate=m.get("fix_rate", 0.0),
+                rollback_rate=m.get("rollback_rate", 0.0),
+                no_fix_ratio=m.get("no_fix_ratio", 0.0),
+                approval_backlog=m.get("approval_backlog", 0),
+                mean_cvss=m.get("mean_cvss"),
+                severity_dist=m.get("severity_dist", {}),
+                cloud_breakdown=m.get("cloud_breakdown", {}),
+                retry_usage=m.get("retry_usage", 0),
+                policy_gate_rate=m.get("policy_gate_rate", 0.0),
+            )
+            lines += ["## Metrics", "", rm.as_markdown_table(), ""]
+
+        # Phase 9: Trend delta
+        if report.trend_delta:
+            from app.reports.trend_tracker import TrendDelta
+            td = report.trend_delta
+            delta = TrendDelta(
+                has_previous=td.get("has_previous", False),
+                new_cves=td.get("new_cves", []),
+                resolved_cves=td.get("resolved_cves", []),
+                regression_cves=td.get("regression_cves", []),
+                fix_rate_delta=td.get("fix_rate_delta"),
+                mean_cvss_delta=td.get("mean_cvss_delta"),
+            )
+            lines += ["", delta.as_markdown(), ""]
 
         lines += [
             "## Findings",

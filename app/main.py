@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import sys
+from typing import Optional
 
 # Allow running as `python app/main.py` from the project root without
 # installing the package or setting PYTHONPATH manually.
@@ -218,7 +219,8 @@ def cmd_analyze(
     env_tier:      str  = "",
     auto_rollback: bool = False,
     max_retries:   int  = 2,
-) -> None:
+    ci_summary:    bool = False,
+) -> Optional[str]:
     """Scan + build remediation plans + run policy engine.
 
     Without --execute:       dry-run analysis table only.
@@ -228,6 +230,10 @@ def cmd_analyze(
     With    --policy-file:   load custom policy YAML.
     With    --auto-rollback: automatically rollback failed fixes.
     With    --max-retries N: number of re-scan retries before rollback (default 2).
+    With    --summary:       print compact CI summary line; return overall_status.
+
+    Returns:
+        overall_status string (PASS/FAIL/PARTIAL/DRY_RUN) or None.
     """
     from app.agent.agent import VulnFixAgent
     from app.agent.executor import RemediationExecutor
@@ -371,7 +377,15 @@ def cmd_analyze(
             "[dim]Run with [bold]analyze --execute[/bold] to apply auto-fixable plans.[/dim]\n"
         )
         _write_report(report, [], report_dir, dry_run=True)
-        return
+        status = "DRY_RUN"
+        if ci_summary:
+            console.print(
+                f"[bold]CI SUMMARY[/bold] status={status} "
+                f"findings={report.total_findings} "
+                f"auto_fix={report.total_auto_fixable} "
+                f"approval={report.total_needs_approval}"
+            )
+        return status
 
     # --- Phase 2: Live Execute -----------------------------------------
     console.rule("[bold red]Executing Auto-Fixable Plans[/bold red]")
@@ -436,6 +450,25 @@ def cmd_analyze(
     # --- Phase 4: Write Report -----------------------------------------
     _write_report(report, verify_pairs, report_dir, dry_run=False)
 
+    # Phase 9: determine status from report counts
+    if report.total_findings == 0 or report.total_auto_fixable == 0:
+        status = "DRY_RUN"
+    elif report.total_failed > 0 and report.total_fixed == 0:
+        status = "FAIL"
+    elif report.total_failed > 0:
+        status = "PARTIAL"
+    else:
+        status = "PASS"
+
+    if ci_summary:
+        console.print(
+            f"[bold]CI SUMMARY[/bold] status={status} "
+            f"fixed={report.total_auto_fixable} "
+            f"failed={report.total_failed} "
+            f"rolled_back={report.total_rolled_back}"
+        )
+    return status
+
 # ---------------------------------------------------------------------------
 # Report helper
 # ---------------------------------------------------------------------------
@@ -448,11 +481,33 @@ def _write_report(
 ) -> None:
     """Build and write Markdown + JSON reports to *report_dir*."""
     from app.reports.report import ReportGenerator, ReportFormat
+    from app.reports.metrics import MetricsCollector
+    from app.reports.trend_tracker import TrendTracker
     from pathlib import Path
     from datetime import datetime, timezone
 
     gen    = ReportGenerator()
-    report = gen.build(agent_report, verifications or None)
+
+    # Phase 9: build a preliminary report (no metrics yet) for MetricsCollector
+    pre_report = gen.build(agent_report, verifications or None)
+
+    # Phase 9: Compute metrics
+    collector = MetricsCollector()
+    metrics   = collector.collect(pre_report, verifications or [])
+
+    # Phase 9: Trend delta (compare vs previous run before recording)
+    tracker   = TrendTracker(history_path=Path(report_dir) / ".vulnfix_history.jsonl")
+    cve_ids   = [f.cve for f in pre_report.findings if f.cve]
+    fixed_ids = [f.cve for f in pre_report.findings if f.exec_status == "FIXED" and f.cve]
+    trend     = tracker.delta(metrics, cve_ids, fixed_ids)
+
+    # Build final report with metrics + trend embedded
+    report = gen.build(agent_report, verifications or None,
+                       metrics=metrics, trend_delta=trend)
+
+    # Record this run to history (after delta so previous run is still latest)
+    if not dry_run:
+        tracker.record(metrics, cve_ids, fixed_ids)
 
     ts     = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     prefix = "dryrun" if dry_run else "live"
@@ -461,6 +516,8 @@ def _write_report(
     md_path   = gen.write(report, out / f"vulnfix_{prefix}_{ts}.md",   fmt=ReportFormat.MARKDOWN)
     json_path = gen.write(report, out / f"vulnfix_{prefix}_{ts}.json", fmt=ReportFormat.JSON)
 
+    # Phase 9: Console metrics summary
+    fix_pct = f"{metrics.fix_rate * 100:.0f}%"
     console.print(f"\n[bold]Reports written:[/bold]")
     console.print(f"  Markdown : [cyan]{md_path}[/cyan]")
     console.print(f"  JSON     : [cyan]{json_path}[/cyan]")
@@ -468,6 +525,30 @@ def _write_report(
         f"\n  Overall status : [bold {'green' if report.overall_status == 'PASS' else 'yellow'}]"
         f"{report.overall_status}[/bold {'green' if report.overall_status == 'PASS' else 'yellow'}]"
     )
+
+    # Phase 9: Metrics one-liner
+    cvss_str = f"  mean_cvss={metrics.mean_cvss:.1f}" if metrics.mean_cvss else ""
+    console.print(
+        f"  Metrics: fix_rate={fix_pct}"
+        f"  rollback={metrics.rollback_rate * 100:.0f}%"
+        f"  gate={metrics.policy_gate_rate * 100:.0f}%"
+        f"{cvss_str}"
+    )
+
+    # Phase 9: Trend regression alert
+    if trend.has_previous and trend.regression_detected:
+        console.print(
+            f"\n  [bold red][!] REGRESSION: {len(trend.regression_cves)} CVE(s) reappeared "
+            f"after being previously fixed![/bold red]"
+        )
+    if trend.has_previous and trend.new_cves:
+        console.print(
+            f"  [yellow]New CVEs since last run: {len(trend.new_cves)}[/yellow]"
+        )
+    if trend.has_previous and trend.resolved_cves:
+        console.print(
+            f"  [green]CVEs resolved since last run: {len(trend.resolved_cves)}[/green]"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -562,6 +643,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="Number of re-scan retries before triggering rollback (default: 2)",
     )
+    analyze_p.add_argument(
+        "--summary",
+        action="store_true",
+        default=False,
+        help="Print one-line CI summary and exit with structured code: 0=PASS 1=FAIL 2=PARTIAL 3=DRY_RUN",
+    )
     subparsers.add_parser("trivy-check", help="Verify Trivy binary is installed and show version")
 
     prov = subparsers.add_parser("provision", help="Provision lab VMs in AWS and GCP")
@@ -615,7 +702,7 @@ def main() -> int:
     if args.command == "scan":
         cmd_scan(aws, gcp, output_format=getattr(args, "format", "table"))
     elif args.command == "analyze":
-        cmd_analyze(
+        status = cmd_analyze(
             aws, gcp,
             execute=getattr(args, "execute", False),
             report_dir=getattr(args, "report_dir", "reports"),
@@ -624,7 +711,12 @@ def main() -> int:
             env_tier=getattr(args, "env", ""),
             auto_rollback=getattr(args, "auto_rollback", False),
             max_retries=getattr(args, "max_retries", 2),
+            ci_summary=getattr(args, "summary", False),
         )
+        # Phase 9: CI-friendly exit codes
+        # 0=PASS  1=FAIL  2=PARTIAL  3=DRY_RUN  4=NEEDS_APPROVAL
+        _exit_codes = {"PASS": 0, "FAIL": 1, "PARTIAL": 2, "DRY_RUN": 3}
+        return _exit_codes.get(status or "DRY_RUN", 1)
     else:
         cmd_info(aws, gcp)
 
