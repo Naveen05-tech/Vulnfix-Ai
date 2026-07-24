@@ -1,0 +1,281 @@
+"""
+VulnFix AI — CLI entrypoint.
+
+Usage:
+    python app/main.py                  Print system info and registered VMs
+    python app/main.py scan             Run scanner, print findings as JSON
+    python app/main.py analyze          Scan + build remediation plans
+    python app/main.py --help           Show help
+
+Phase 9 will expose the same operations via a FastAPI REST API.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+# Allow running as `python app/main.py` from the project root without
+# installing the package or setting PYTHONPATH manually.
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+# Force UTF-8 output on Windows to avoid cp1252 encode errors with rich
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+
+import argparse
+import json
+from datetime import datetime, timezone
+
+from dotenv import load_dotenv
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+from rich import box
+
+# Load .env (silently ignored if file is absent)
+load_dotenv()
+
+from app.agent.agent import VulnFixAgent
+from app.cloud.aws import AWSProvider
+from app.cloud.gcp import GCPProvider
+from app.scanners.trivy_scanner import TrivyScanner
+
+console = Console()
+
+# ---------------------------------------------------------------------------
+# CLI helpers
+# ---------------------------------------------------------------------------
+
+BANNER = """
+ __   __       _      _____ _        _    ___ 
+ \\ \\ / /_ _| |_ __ |  ___(_)_  __ / \\  |_ _|
+  \\ V / | | | | '_ \\| |_  | \\ \\/ // _ \\  | | 
+   \\_/  |_,_|_|_| |_|  _| |_|>  </ ___ \\ | | 
+        |___/    |_|  |_|   /_/\\_/_/   \\_\\___|
+
+  Autonomous Multi-Cloud Vulnerability Remediation
+"""
+
+
+def build_providers() -> tuple:
+    """Instantiate cloud provider adapters from environment variables."""
+    aws_region = os.getenv("AWS_REGION", "us-east-1")
+    gcp_project = os.getenv("GCP_PROJECT_ID", "stub-project")
+    gcp_region = os.getenv("GCP_REGION", "us-central1")
+
+    aws = AWSProvider(region=aws_region)
+    gcp = GCPProvider(project_id=gcp_project, region=gcp_region)
+    return aws, gcp
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: default (no subcommand)
+# ---------------------------------------------------------------------------
+
+def cmd_info(aws: AWSProvider, gcp: GCPProvider) -> None:
+    """Print system info and list registered VMs."""
+    console.print(BANNER, style="bold cyan")
+    console.print(
+        Panel(
+            f"[bold]VulnFix AI[/bold]  •  Phase 1 — Local Foundation\n"
+            f"Started: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}\n"
+            f"Env: [yellow]{os.getenv('VULNFIX_ENV', 'development')}[/yellow]",
+            title="System Info",
+            border_style="cyan",
+        )
+    )
+
+    table = Table(title="Registered VMs", box=box.ROUNDED, border_style="blue")
+    table.add_column("Cloud", style="cyan", no_wrap=True)
+    table.add_column("VM ID", style="white")
+    table.add_column("Name", style="green")
+    table.add_column("Region", style="yellow")
+    table.add_column("Status", style="magenta")
+    table.add_column("OS", style="white")
+
+    for provider in [aws, gcp]:
+        for vm in provider.list_vms():
+            status_style = "green" if vm.status == "running" else "red"
+            table.add_row(
+                vm.cloud.upper(),
+                vm.vm_id,
+                vm.name,
+                vm.region,
+                f"[{status_style}]{vm.status}[/{status_style}]",
+                vm.os,
+            )
+
+    console.print(table)
+    console.print(
+        "\n[dim]Tip: run [bold]python app/main.py scan[/bold] to find vulnerabilities[/dim]"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: scan
+# ---------------------------------------------------------------------------
+
+def cmd_scan(aws: AWSProvider, gcp: GCPProvider, output_format: str) -> None:
+    """Run the scanner and print normalized vulnerability findings."""
+    console.print("\n[bold cyan]>> Running vulnerability scan...[/bold cyan]\n")
+
+    scanner = TrivyScanner()
+    findings = []
+
+    for provider in [aws, gcp]:
+        for vm in provider.list_vms():
+            vm_findings = scanner.scan(vm=vm)
+            findings.extend(vm_findings)
+
+    if output_format == "json":
+        # Machine-readable JSON output
+        data = [f.model_dump(mode="json") for f in findings]
+        print(json.dumps(data, indent=2, default=str))
+        return
+
+    # Human-readable rich table
+    sev_colors = {
+        "CRITICAL": "bold red",
+        "HIGH": "red",
+        "MEDIUM": "yellow",
+        "LOW": "green",
+        "UNKNOWN": "dim",
+    }
+
+    table = Table(
+        title=f"Vulnerability Findings ({len(findings)} total)",
+        box=box.ROUNDED,
+        border_style="red",
+    )
+    table.add_column("Cloud", style="cyan", no_wrap=True)
+    table.add_column("VM", style="white")
+    table.add_column("CVE", style="bold white")
+    table.add_column("Package", style="yellow")
+    table.add_column("Installed", style="dim")
+    table.add_column("Fixed", style="green")
+    table.add_column("Severity", no_wrap=True)
+    table.add_column("CVSS", justify="right")
+
+    for f in findings:
+        sev = f.severity.upper() if hasattr(f.severity, "upper") else str(f.severity)
+        table.add_row(
+            f.cloud.upper() if hasattr(f.cloud, "upper") else str(f.cloud),
+            f.vm_id,
+            f.cve,
+            f.package,
+            f.installed_version,
+            f.fixed_version or "—",
+            f"[{sev_colors.get(sev, 'white')}]{sev}[/{sev_colors.get(sev, 'white')}]",
+            str(f.cvss_score) if f.cvss_score else "—",
+        )
+
+    console.print(table)
+
+    # Summary counts
+    from collections import Counter
+    counts = Counter(
+        f.severity.upper() if hasattr(f.severity, "upper") else str(f.severity)
+        for f in findings
+    )
+    console.print(
+        f"\n[bold]Summary:[/bold] "
+        f"[bold red]{counts.get('CRITICAL', 0)} CRITICAL[/bold red]  "
+        f"[red]{counts.get('HIGH', 0)} HIGH[/red]  "
+        f"[yellow]{counts.get('MEDIUM', 0)} MEDIUM[/yellow]  "
+        f"[green]{counts.get('LOW', 0)} LOW[/green]"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: analyze
+# ---------------------------------------------------------------------------
+
+def cmd_analyze(aws: AWSProvider, gcp: GCPProvider) -> None:
+    """Scan + build remediation plans + run policy engine."""
+    console.print("\n[bold cyan]>> Running scan + analysis...[/bold cyan]\n")
+
+    agent = VulnFixAgent(providers=[aws, gcp], dry_run=True)
+    findings = agent.run_scan()
+    analyzed = agent.analyze(findings)
+
+    table = Table(
+        title=f"Remediation Plans ({len(analyzed)} findings)",
+        box=box.ROUNDED,
+        border_style="magenta",
+    )
+    table.add_column("CVE", style="bold white")
+    table.add_column("Package", style="yellow")
+    table.add_column("Action", style="cyan")
+    table.add_column("Risk", style="red")
+    table.add_column("Reboot?", justify="center")
+    table.add_column("Policy Decision", style="green")
+
+    for plan, decision in analyzed:
+        vuln = plan.vulnerability
+        cve_str = vuln.cve if vuln else "—"
+        pkg_str = plan.package or (vuln.package if vuln else "—")
+
+        decision_color = "green" if "ALLOW" in decision else (
+            "yellow" if "APPROVAL" in decision else "red"
+        )
+        reboot_str = "[!] Yes" if plan.requires_reboot else "No"
+
+        table.add_row(
+            cve_str,
+            pkg_str,
+            plan.action,
+            plan.risk,
+            reboot_str,
+            f"[{decision_color}]{decision}[/{decision_color}]",
+        )
+
+    console.print(table)
+
+
+# ---------------------------------------------------------------------------
+# Argument parser
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="vulnfix",
+        description="VulnFix AI — Autonomous Multi-Cloud Vulnerability Remediation",
+    )
+    parser.add_argument(
+        "--format",
+        choices=["table", "json"],
+        default="table",
+        help="Output format for scan results (default: table)",
+    )
+
+    subparsers = parser.add_subparsers(dest="command")
+    subparsers.add_parser("scan", help="Run vulnerability scanner")
+    subparsers.add_parser("analyze", help="Scan + build remediation plans")
+
+    return parser
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    aws, gcp = build_providers()
+
+    if args.command == "scan":
+        cmd_scan(aws, gcp, output_format=args.format)
+    elif args.command == "analyze":
+        cmd_analyze(aws, gcp)
+    else:
+        cmd_info(aws, gcp)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
