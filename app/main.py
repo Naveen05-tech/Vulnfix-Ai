@@ -2,14 +2,15 @@
 VulnFix AI — CLI entrypoint.
 
 Usage:
-    python app/main.py                  Print system info and registered VMs
-    python app/main.py scan             Run scanner, print findings as table
-    python app/main.py scan --format json  Output findings as JSON
-    python app/main.py analyze          Scan + build remediation plans
-    python app/main.py trivy-check      Verify Trivy binary is installed
-    python app/main.py provision        Provision lab VMs in AWS and GCP
-    python app/main.py teardown         Terminate lab VMs
-    python app/main.py --help           Show help
+ *   python app/main.py                      Print system info and registered VMs
+ *   python app/main.py scan                 Run scanner, print findings as table
+ *   python app/main.py scan --format json   Output findings as JSON
+ *   python app/main.py analyze              Scan + build remediation plans (dry-run)
+ *   python app/main.py analyze --execute    Execute auto-fixable plans + verify + report
+ *   python app/main.py trivy-check          Verify Trivy binary is installed
+ *   python app/main.py provision            Provision lab VMs in AWS and GCP
+ *   python app/main.py teardown             Terminate lab VMs
+ *   python app/main.py --help               Show help
 
 Phase 9 will expose the same operations via a FastAPI REST API.
 """
@@ -207,14 +208,28 @@ def cmd_scan(aws: AWSProvider, gcp: GCPProvider, output_format: str) -> None:
 # Subcommand: analyze
 # ---------------------------------------------------------------------------
 
-def cmd_analyze(aws: AWSProvider, gcp: GCPProvider) -> None:
-    """Scan + build remediation plans + run policy engine (dry-run)."""
+def cmd_analyze(
+    aws: AWSProvider,
+    gcp: GCPProvider,
+    execute: bool = False,
+    report_dir: str = "reports",
+) -> None:
+    """Scan + build remediation plans + run policy engine.
+
+    Without --execute: dry-run analysis table only.
+    With    --execute: execute auto-fixable plans → verify → rollback → report.
+    """
     from app.agent.agent import VulnFixAgent
+    from app.agent.executor import RemediationExecutor
+    from app.agent.verifier import RemediationVerifier
     from app.agent.validator import PolicyDecision
+    from app.reports.report import ReportGenerator, ReportFormat
 
-    console.print("\n[bold cyan]>> Running analysis (dry-run)...[/bold cyan]\n")
+    mode_label = "[bold red]LIVE EXECUTION[/bold red]" if execute else "[bold cyan]DRY-RUN[/bold cyan]"
+    console.print(f"\n[bold cyan]>> Running analysis ({mode_label}[bold cyan])...[/bold cyan]\n")
 
-    agent    = VulnFixAgent(providers=[aws, gcp], dry_run=True)
+    # --- Phase 1: Scan + Plan + Policy ---------------------------------
+    agent    = VulnFixAgent(providers=[aws, gcp], dry_run=not execute)
     report   = agent.run()
 
     dec_colors = {
@@ -271,17 +286,15 @@ def cmd_analyze(aws: AWSProvider, gcp: GCPProvider) -> None:
 
         console.print(table)
 
-        # Per-VM summary
-        auto_n     = len(vm_report.auto_fixable)
-        gate_n     = len(vm_report.needs_approval)
-        no_fix_n   = len(vm_report.no_fix)
+        auto_n   = len(vm_report.auto_fixable)
+        gate_n   = len(vm_report.needs_approval)
+        no_fix_n = len(vm_report.no_fix)
         console.print(
             f"  [green]{auto_n} auto-fixable[/green]  "
             f"[yellow]{gate_n} need approval[/yellow]  "
             f"[dim]{no_fix_n} no fix available[/dim]\n"
         )
 
-    # Global summary
     console.rule("[bold]Run Summary[/bold]")
     console.print(
         f"  VMs analyzed   : [cyan]{len(report.vm_reports)}[/cyan]\n"
@@ -290,11 +303,96 @@ def cmd_analyze(aws: AWSProvider, gcp: GCPProvider) -> None:
         f"  Need approval  : [yellow]{report.total_needs_approval}[/yellow]\n"
         f"  No fix         : [dim]{report.total_no_fix}[/dim]\n"
     )
+
+    if not execute:
+        console.print(
+            "[dim]Run with [bold]analyze --execute[/bold] to apply auto-fixable plans.[/dim]\n"
+        )
+        _write_report(report, [], report_dir, dry_run=True)
+        return
+
+    # --- Phase 2: Live Execute -----------------------------------------
+    console.rule("[bold red]Executing Auto-Fixable Plans[/bold red]")
+
+    exec_results = report.execution_results
+    if not exec_results:
+        console.print("[yellow]No auto-fixable plans were executed.[/yellow]\n")
+        _write_report(report, [], report_dir, dry_run=False)
+        return
+
+    for res in exec_results:
+        vuln  = res.plan.vulnerability
+        label = f"{vuln.cve} / {res.plan.package}" if vuln else res.plan.package or "?"
+        color = {
+            "FIXED":             "green",
+            "FAILED":            "red",
+            "AWAITING_APPROVAL": "yellow",
+            "SKIPPED":           "dim",
+            "PENDING":           "cyan",
+        }.get(res.status, "white")
+        console.print(f"  [{color}]{res.status:20s}[/{color}] {label}")
+
+    # --- Phase 3: Verify -----------------------------------------------
+    console.rule("[bold cyan]Verifying Fixes[/bold cyan]")
+
+    provider_map = {aws.cloud_name: aws, gcp.cloud_name: gcp}
+    verify_pairs: list = []
+
+    for vm_report in report.vm_reports:
+        cloud_name = vm_report.vm.cloud.lower()
+        provider   = provider_map.get(cloud_name)
+        verifier   = RemediationVerifier(
+            provider=provider,
+            auto_rollback=False,   # never auto-rollback in CLI; human decides
+        )
+        for res in exec_results:
+            vuln = res.plan.vulnerability
+            if vuln and vuln.vm_id == vm_report.vm.vm_id:
+                vr = verifier.verify(res, vm_report.vm)
+                verify_pairs.append(vr)
+                icon = "[OK]" if vr.verified else ("[ROLLBACK]" if vr.rolled_back else "[WARN]")
+                console.print(f"  {icon} {vr.summary}")
+
+    # --- Phase 4: Write Report -----------------------------------------
+    _write_report(report, verify_pairs, report_dir, dry_run=False)
+
+# ---------------------------------------------------------------------------
+# Report helper
+# ---------------------------------------------------------------------------
+
+def _write_report(
+    agent_report,
+    verifications: list,
+    report_dir: str,
+    dry_run: bool,
+) -> None:
+    """Build and write Markdown + JSON reports to *report_dir*."""
+    from app.reports.report import ReportGenerator, ReportFormat
+    from pathlib import Path
+    from datetime import datetime, timezone
+
+    gen    = ReportGenerator()
+    report = gen.build(agent_report, verifications or None)
+
+    ts     = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    prefix = "dryrun" if dry_run else "live"
+    out    = Path(report_dir)
+
+    md_path   = gen.write(report, out / f"vulnfix_{prefix}_{ts}.md",   fmt=ReportFormat.MARKDOWN)
+    json_path = gen.write(report, out / f"vulnfix_{prefix}_{ts}.json", fmt=ReportFormat.JSON)
+
+    console.print(f"\n[bold]Reports written:[/bold]")
+    console.print(f"  Markdown : [cyan]{md_path}[/cyan]")
+    console.print(f"  JSON     : [cyan]{json_path}[/cyan]")
     console.print(
-        "[dim]Run with [bold]--execute[/bold] (Phase 5) to apply auto-fixable plans.[/dim]\n"
+        f"\n  Overall status : [bold {'green' if report.overall_status == 'PASS' else 'yellow'}]"
+        f"{report.overall_status}[/bold {'green' if report.overall_status == 'PASS' else 'yellow'}]"
     )
 
 
+# ---------------------------------------------------------------------------
+# Subcommand: trivy-check
+# ---------------------------------------------------------------------------
 
 
 # ---------------------------------------------------------------------------
@@ -345,7 +443,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output format (default: table)",
     )
 
-    subparsers.add_parser("analyze",     help="Scan + build remediation plans")
+    analyze_p = subparsers.add_parser("analyze", help="Scan + build remediation plans")
+    analyze_p.add_argument(
+        "--execute",
+        action="store_true",
+        default=False,
+        help="Execute auto-fixable plans, verify fixes, write report (default: dry-run only)",
+    )
+    analyze_p.add_argument(
+        "--report-dir",
+        default="reports",
+        help="Directory to write the remediation report (default: reports/)",
+    )
     subparsers.add_parser("trivy-check", help="Verify Trivy binary is installed and show version")
 
     prov = subparsers.add_parser("provision", help="Provision lab VMs in AWS and GCP")
@@ -399,7 +508,11 @@ def main() -> int:
     if args.command == "scan":
         cmd_scan(aws, gcp, output_format=getattr(args, "format", "table"))
     elif args.command == "analyze":
-        cmd_analyze(aws, gcp)
+        cmd_analyze(
+            aws, gcp,
+            execute=getattr(args, "execute", False),
+            report_dir=getattr(args, "report_dir", "reports"),
+        )
     else:
         cmd_info(aws, gcp)
 
