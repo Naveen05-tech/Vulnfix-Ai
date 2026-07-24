@@ -22,8 +22,9 @@ google-generativeai>=0.8,<1.0   # Gemini advisory integration
 pyyaml>=6.0,<7.0               # YAML policy config loading
 
 # ── Future phases (commented out until needed) ────────────────────────────────
-# fastapi>=0.111              # Phase 9   — REST API
-# uvicorn[standard]>=0.29     # Phase 9   — ASGI server
-# sqlalchemy>=2.0             # Phase 9   — ORM
-# psycopg2-binary>=2.9        # Phase 9   — PostgreSQL adapter
-# apscheduler>=3.10           # Phase 10  — Scheduling
+fastapi>=0.111,<1.0          # Phase 10  — REST API
+uvicorn[standard]>=0.29      # Phase 10  — ASGI server
+httpx>=0.27                  # Phase 10  — Async HTTP client (TestClient)
+# sqlalchemy>=2.0             # Future    — ORM (not needed for file-backed store)
+# psycopg2-binary>=2.9        # Future    — PostgreSQL adapter
+# apscheduler>=3.10           # Future    — Scheduling

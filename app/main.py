@@ -552,6 +552,39 @@ def _write_report(
 
 
 # ---------------------------------------------------------------------------
+# Subcommand: serve (Phase 10)
+# ---------------------------------------------------------------------------
+
+def _cmd_serve(
+    host:      str  = "127.0.0.1",
+    port:      int  = 8080,
+    reload:    bool = False,
+    log_level: str  = "info",
+) -> None:
+    """Launch the VulnFix AI REST API via uvicorn."""
+    try:
+        import uvicorn
+    except ImportError:
+        console.print("[red][!!][/red] uvicorn not found. Install with: pip install uvicorn[standard]")
+        return
+
+    console.print(f"\n[bold cyan]>> VulnFix AI REST API[/bold cyan]")
+    console.print(f"   Listening on : [green]http://{host}:{port}[/green]")
+    console.print(f"   Interactive docs : [cyan]http://{host}:{port}/docs[/cyan]")
+    console.print(f"   Redoc            : [cyan]http://{host}:{port}/redoc[/cyan]")
+    console.print(f"   Hot-reload : {'on' if reload else 'off'}  |  Log level : {log_level}")
+    console.print("\n[dim]Press Ctrl+C to stop.[/dim]\n")
+
+    uvicorn.run(
+        "app.api.server:app",
+        host=host,
+        port=port,
+        reload=reload,
+        log_level=log_level,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Subcommand: trivy-check
 # ---------------------------------------------------------------------------
 
@@ -651,6 +684,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers.add_parser("trivy-check", help="Verify Trivy binary is installed and show version")
 
+    # Phase 10: REST API server
+    serve_p = subparsers.add_parser("serve", help="Start the VulnFix AI REST API server")
+    serve_p.add_argument("--host",      default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    serve_p.add_argument("--port",      type=int, default=8080, help="Bind port (default: 8080)")
+    serve_p.add_argument("--reload",    action="store_true", default=False,
+                         help="Enable hot-reload (dev only)")
+    serve_p.add_argument("--log-level", default="info",
+                         choices=["debug", "info", "warning", "error"],
+                         help="Uvicorn log level (default: info)")
+
     prov = subparsers.add_parser("provision", help="Provision lab VMs in AWS and GCP")
     prov.add_argument("--aws-only",  action="store_true", help="Only provision AWS VM")
     prov.add_argument("--gcp-only",  action="store_true", help="Only provision GCP VM")
@@ -674,6 +717,15 @@ def main() -> int:
 
     if args.command == "trivy-check":
         cmd_trivy_check()
+        return 0
+
+    if args.command == "serve":
+        _cmd_serve(
+            host=getattr(args, "host", "127.0.0.1"),
+            port=getattr(args, "port", 8080),
+            reload=getattr(args, "reload", False),
+            log_level=getattr(args, "log_level", "info"),
+        )
         return 0
 
     if args.command == "provision":
