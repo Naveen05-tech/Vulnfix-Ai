@@ -208,45 +208,93 @@ def cmd_scan(aws: AWSProvider, gcp: GCPProvider, output_format: str) -> None:
 # ---------------------------------------------------------------------------
 
 def cmd_analyze(aws: AWSProvider, gcp: GCPProvider) -> None:
-    """Scan + build remediation plans + run policy engine."""
-    console.print("\n[bold cyan]>> Running scan + analysis...[/bold cyan]\n")
+    """Scan + build remediation plans + run policy engine (dry-run)."""
+    from app.agent.agent import VulnFixAgent
+    from app.agent.validator import PolicyDecision
 
-    agent = VulnFixAgent(providers=[aws, gcp], dry_run=True)
-    findings = agent.run_scan()
-    analyzed = agent.analyze(findings)
+    console.print("\n[bold cyan]>> Running analysis (dry-run)...[/bold cyan]\n")
 
-    table = Table(
-        title=f"Remediation Plans ({len(analyzed)} findings)",
-        box=box.ROUNDED,
-        border_style="magenta",
+    agent    = VulnFixAgent(providers=[aws, gcp], dry_run=True)
+    report   = agent.run()
+
+    dec_colors = {
+        PolicyDecision.ALLOW:            "green",
+        PolicyDecision.REQUIRE_APPROVAL: "yellow",
+        PolicyDecision.DENY:             "red",
+    }
+    dec_labels = {
+        PolicyDecision.ALLOW:            "[AUTO] Auto-fix",
+        PolicyDecision.REQUIRE_APPROVAL: "[GATE] Needs approval",
+        PolicyDecision.DENY:             "[DENY] Blocked",
+    }
+
+    for vm_report in report.vm_reports:
+        vm = vm_report.vm
+        console.rule(
+            f"[bold blue]{vm.cloud.upper()} / {vm.vm_id}[/bold blue]  "
+            f"[dim]({vm.os})[/dim]"
+        )
+
+        table = Table(
+            title=f"{len(vm_report.plans)} remediation plan(s)",
+            box=box.ROUNDED,
+            border_style="blue",
+            show_lines=True,
+        )
+        table.add_column("CVE",     style="bold white", no_wrap=True)
+        table.add_column("Package", style="yellow")
+        table.add_column("Action",  style="cyan")
+        table.add_column("Risk",    no_wrap=True)
+        table.add_column("Reboot?", justify="center")
+        table.add_column("Command", style="dim", max_width=50, overflow="fold")
+        table.add_column("Policy",  no_wrap=True)
+
+        for vuln, plan, decision, reason in vm_report.plans:
+            sev   = str(vuln.severity).upper()
+            color = {"CRITICAL": "bold red", "HIGH": "red",
+                     "MEDIUM": "yellow", "LOW": "green"}.get(sev, "white")
+            dec_col   = dec_colors.get(decision, "white")
+            dec_label = dec_labels.get(decision, str(decision))
+
+            reboot_str = "[bold yellow][!] Yes[/bold yellow]" if plan.requires_reboot else "No"
+            cmd_str    = (plan.shell_command or "—")[:80]
+
+            table.add_row(
+                f"[{color}]{vuln.cve}[/{color}]",
+                plan.package or "—",
+                plan.action,
+                f"[{color}]{plan.risk}[/{color}]",
+                reboot_str,
+                cmd_str,
+                f"[{dec_col}]{dec_label}[/{dec_col}]",
+            )
+
+        console.print(table)
+
+        # Per-VM summary
+        auto_n     = len(vm_report.auto_fixable)
+        gate_n     = len(vm_report.needs_approval)
+        no_fix_n   = len(vm_report.no_fix)
+        console.print(
+            f"  [green]{auto_n} auto-fixable[/green]  "
+            f"[yellow]{gate_n} need approval[/yellow]  "
+            f"[dim]{no_fix_n} no fix available[/dim]\n"
+        )
+
+    # Global summary
+    console.rule("[bold]Run Summary[/bold]")
+    console.print(
+        f"  VMs analyzed   : [cyan]{len(report.vm_reports)}[/cyan]\n"
+        f"  Total findings : [white]{report.total_findings}[/white]\n"
+        f"  Auto-fixable   : [green]{report.total_auto_fixable}[/green]\n"
+        f"  Need approval  : [yellow]{report.total_needs_approval}[/yellow]\n"
+        f"  No fix         : [dim]{report.total_no_fix}[/dim]\n"
     )
-    table.add_column("CVE", style="bold white")
-    table.add_column("Package", style="yellow")
-    table.add_column("Action", style="cyan")
-    table.add_column("Risk", style="red")
-    table.add_column("Reboot?", justify="center")
-    table.add_column("Policy Decision", style="green")
+    console.print(
+        "[dim]Run with [bold]--execute[/bold] (Phase 5) to apply auto-fixable plans.[/dim]\n"
+    )
 
-    for plan, decision in analyzed:
-        vuln = plan.vulnerability
-        cve_str = vuln.cve if vuln else "—"
-        pkg_str = plan.package or (vuln.package if vuln else "—")
 
-        decision_color = "green" if "ALLOW" in decision else (
-            "yellow" if "APPROVAL" in decision else "red"
-        )
-        reboot_str = "[!] Yes" if plan.requires_reboot else "No"
-
-        table.add_row(
-            cve_str,
-            pkg_str,
-            plan.action,
-            plan.risk,
-            reboot_str,
-            f"[{decision_color}]{decision}[/{decision_color}]",
-        )
-
-    console.print(table)
 
 
 # ---------------------------------------------------------------------------

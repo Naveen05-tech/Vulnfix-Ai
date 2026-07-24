@@ -1,101 +1,343 @@
 """
-VulnFix AI Agent — orchestrates the full Observe→Analyze→Plan→Execute loop.
+VulnFix AI Agent — Phase 4.
 
-Phase 1: stub only — wires scanner → planner → validator together and
-         prints what *would* happen without touching any real infrastructure.
-Phase 6: replaces the deterministic planner call with an LLM call and adds
-         tool-use / ReAct-style reasoning.
+Orchestrates the full Observe → Analyze → Plan → Execute loop.
+
+Phase 4 capabilities:
+  - Groups findings by VM for ordered per-VM remediation
+  - Runs plans through PolicyValidator before any execution
+  - Dry-run mode (default) prints exactly what WOULD happen
+  - Live mode routes commands to the correct cloud executor
+  - Returns structured RemediationResult records for reporting
+
+Phase 6 upgrade:
+  - Replace deterministic planner with LLM call (with deterministic fallback)
+  - Add ReAct-style tool use for complex remediations
+
+Phase 8 upgrade:
+  - Add post-fix verification (re-scan) and automatic rollback on failure
 """
 
 from __future__ import annotations
 
-import json
+import logging
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Optional
 
+from app.agent.executor import RemediationExecutor
 from app.agent.planner import RemediationPlanner
 from app.agent.validator import PolicyDecision, PolicyValidator
-from app.cloud.base import CloudProvider
-from app.models.vulnerability import RemediationPlan, RemediationResult, RemediationStatus, Vulnerability
+from app.cloud.base import CloudProvider, VMInfo
+from app.models.vulnerability import (
+    RemediationPlan,
+    RemediationResult,
+    RemediationStatus,
+    Vulnerability,
+)
 from app.scanners.trivy_scanner import TrivyScanner
 
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Per-VM analysis report
+# ---------------------------------------------------------------------------
+
+@dataclass
+class VmAnalysisReport:
+    """
+    Full analysis for a single VM: findings, plans, and policy decisions.
+    Produced by VulnFixAgent.analyze() for one VM.
+    """
+    vm: VMInfo
+    findings: list[Vulnerability]
+    plans: list[tuple[Vulnerability, RemediationPlan, PolicyDecision, str]]
+    # ^^ (vulnerability, plan, decision, decision_reason)
+
+    @property
+    def auto_fixable(self) -> list[tuple[Vulnerability, RemediationPlan]]:
+        """Plans that are cleared for automatic execution."""
+        return [
+            (v, p) for v, p, dec, _ in self.plans
+            if dec == PolicyDecision.ALLOW and p.action != "NO_FIX_AVAILABLE"
+        ]
+
+    @property
+    def needs_approval(self) -> list[tuple[Vulnerability, RemediationPlan]]:
+        """Plans that require human sign-off."""
+        return [
+            (v, p) for v, p, dec, _ in self.plans
+            if dec == PolicyDecision.REQUIRE_APPROVAL
+        ]
+
+    @property
+    def no_fix(self) -> list[Vulnerability]:
+        """Vulnerabilities with no available fix."""
+        return [v for v, p, _, _ in self.plans if p.action == "NO_FIX_AVAILABLE"]
+
+    @property
+    def denied(self) -> list[tuple[Vulnerability, RemediationPlan, str]]:
+        """Plans that were blocked by policy."""
+        return [
+            (v, p, reason) for v, p, dec, reason in self.plans
+            if dec == PolicyDecision.DENY
+        ]
+
+
+@dataclass
+class AgentRunReport:
+    """
+    Full run report returned by VulnFixAgent.run().
+    Contains one VmAnalysisReport per VM, plus execution results.
+    """
+    vm_reports: list[VmAnalysisReport] = field(default_factory=list)
+    execution_results: list[RemediationResult] = field(default_factory=list)
+    dry_run: bool = True
+
+    @property
+    def total_findings(self) -> int:
+        return sum(len(r.findings) for r in self.vm_reports)
+
+    @property
+    def total_auto_fixable(self) -> int:
+        return sum(len(r.auto_fixable) for r in self.vm_reports)
+
+    @property
+    def total_needs_approval(self) -> int:
+        return sum(len(r.needs_approval) for r in self.vm_reports)
+
+    @property
+    def total_no_fix(self) -> int:
+        return sum(len(r.no_fix) for r in self.vm_reports)
+
+    @property
+    def fixed_count(self) -> int:
+        return sum(
+            1 for r in self.execution_results
+            if r.status == RemediationStatus.FIXED
+        )
+
+    @property
+    def failed_count(self) -> int:
+        return sum(
+            1 for r in self.execution_results
+            if r.status == RemediationStatus.FAILED
+        )
+
+
+# ---------------------------------------------------------------------------
+# VulnFixAgent
+# ---------------------------------------------------------------------------
 
 class VulnFixAgent:
     """
     Top-level orchestrator for VulnFix AI.
 
     Responsibilities:
-        1. Scan cloud VMs for vulnerabilities.
-        2. For each finding, ask the planner to build a remediation plan.
-        3. Submit the plan to the policy engine.
-        4. (Phase 4+) Execute approved plans via the cloud provider.
-        5. (Phase 8+) Verify and rollback if needed.
+      1. Scan all registered cloud VMs for vulnerabilities (via TrivyScanner)
+      2. For each finding, build a RemediationPlan (via RemediationPlanner)
+      3. Validate each plan through the PolicyValidator
+      4. Execute approved plans via RemediationExecutor (dry-run by default)
+      5. (Phase 8) Re-scan to verify fix and rollback on failure
     """
 
     def __init__(
         self,
         providers: list[CloudProvider],
-        scanner: TrivyScanner | None = None,
-        planner: RemediationPlanner | None = None,
-        validator: PolicyValidator | None = None,
+        scanner: Optional[TrivyScanner] = None,
+        planner: Optional[RemediationPlanner] = None,
+        validator: Optional[PolicyValidator] = None,
         dry_run: bool = True,
     ) -> None:
         self.providers = providers
-        self.scanner = scanner or TrivyScanner()
-        self.planner = planner or RemediationPlanner()
+        self.scanner   = scanner   or TrivyScanner()
+        self.planner   = planner   or RemediationPlanner()
         self.validator = validator or PolicyValidator()
-        self.dry_run = dry_run  # Phase 4: set to False to execute for real
+        self.dry_run   = dry_run
 
     # ------------------------------------------------------------------ #
-    # Public API
+    # Scan
     # ------------------------------------------------------------------ #
 
     def run_scan(self) -> list[Vulnerability]:
-        """Scan all registered VMs and return findings."""
+        """Scan all registered VMs and return deduplicated findings."""
         findings: list[Vulnerability] = []
+        seen: set[tuple] = set()
+
         for provider in self.providers:
-            vms = provider.list_vms()
-            for vm in vms:
-                vm_findings = self.scanner.scan(vm=vm)
-                findings.extend(vm_findings)
+            for vm in provider.list_vms():
+                for vuln in self.scanner.scan(vm=vm, provider=provider):
+                    key = (vuln.vm_id, vuln.cve, vuln.package)
+                    if key not in seen:
+                        seen.add(key)
+                        findings.append(vuln)
+
         return findings
 
-    def analyze(self, findings: list[Vulnerability]) -> list[tuple[RemediationPlan, str]]:
+    # ------------------------------------------------------------------ #
+    # Analyze (scan + plan + validate, no execution)
+    # ------------------------------------------------------------------ #
+
+    def analyze(
+        self,
+        findings: Optional[list[Vulnerability]] = None,
+    ) -> list[VmAnalysisReport]:
         """
-        Build and validate a remediation plan for each finding.
+        Build and validate remediation plans for each finding, grouped by VM.
+
+        Args:
+            findings: Pre-existing scan results. If None, performs a live scan.
 
         Returns:
-            List of (plan, decision_reason) tuples.
+            One VmAnalysisReport per VM that has findings.
         """
-        results = []
+        if findings is None:
+            findings = self.run_scan()
+
+        # Group by VM
+        by_vm: dict[str, list[Vulnerability]] = defaultdict(list)
+        vm_info: dict[str, VMInfo] = {}
+
         for vuln in findings:
-            plan = self.planner.plan(vuln)
-            validation = self.validator.validate(plan)
-            results.append((plan, f"{validation.decision.value}: {validation.reason}"))
-        return results
-
-    def run(self) -> list[RemediationResult]:
-        """
-        Full agent loop (Observe → Analyze → Plan → [Execute]).
-
-        In Phase 1 this is a dry run that prints plans without executing.
-        """
-        findings = self.run_scan()
-        analyzed = self.analyze(findings)
-
-        results: list[RemediationResult] = []
-        for plan, decision_str in analyzed:
-            if self.dry_run:
-                status = RemediationStatus.PENDING
-                output = f"[DRY RUN] Would execute: {plan.action}"
-            else:
-                # Phase 4: real execution goes here
-                status = RemediationStatus.PENDING
-                output = "Execution not yet implemented (Phase 4)"
-
-            results.append(
-                RemediationResult(
-                    plan=plan,
-                    status=status,
-                    output=output,
+            by_vm[vuln.vm_id].append(vuln)
+            if vuln.vm_id not in vm_info:
+                # Reconstruct a minimal VMInfo from the vulnerability record
+                vm_info[vuln.vm_id] = VMInfo(
+                    vm_id=vuln.vm_id,
+                    name=vuln.vm_id,
+                    cloud=str(vuln.cloud),
+                    region="unknown",
+                    status="running",
+                    os=vuln.os,
                 )
+
+        reports: list[VmAnalysisReport] = []
+
+        for vm_id, vm_vulns in by_vm.items():
+            vm = vm_info[vm_id]
+            plan_pairs = self.planner.plan_all(vm_vulns)
+
+            analyzed: list[tuple[Vulnerability, RemediationPlan, PolicyDecision, str]] = []
+            for vuln, plan in plan_pairs:
+                result = self.validator.validate(plan)
+                analyzed.append((vuln, plan, result.decision, result.reason))
+                logger.debug(
+                    "vm=%s cve=%s action=%s decision=%s",
+                    vm_id, vuln.cve, plan.action, result.decision.value
+                )
+
+            reports.append(VmAnalysisReport(
+                vm=vm,
+                findings=vm_vulns,
+                plans=analyzed,
+            ))
+
+        return reports
+
+    # ------------------------------------------------------------------ #
+    # Execute
+    # ------------------------------------------------------------------ #
+
+    def execute(
+        self,
+        reports: list[VmAnalysisReport],
+    ) -> list[RemediationResult]:
+        """
+        Execute auto-fixable plans from the analysis reports.
+
+        Only plans with PolicyDecision.ALLOW are executed.
+        REQUIRE_APPROVAL plans produce AWAITING_APPROVAL results.
+        DENY plans are skipped.
+
+        Args:
+            reports: Output of self.analyze().
+
+        Returns:
+            List of RemediationResult objects.
+        """
+        all_results: list[RemediationResult] = []
+
+        for report in reports:
+            # Find the matching provider for this VM's cloud
+            provider = self._provider_for_cloud(report.vm.cloud)
+            if provider is None:
+                logger.warning(
+                    "No provider registered for cloud '%s' — skipping %s",
+                    report.vm.cloud, report.vm.vm_id
+                )
+                continue
+
+            executor = RemediationExecutor(
+                provider=provider,
+                validator=self.validator,
+                dry_run=self.dry_run,
+                take_snapshot=True,
             )
-        return results
+
+            for _vuln, plan, decision, reason in report.plans:
+                if decision == PolicyDecision.DENY:
+                    logger.info(
+                        "Skipping DENIED plan: %s on %s (%s)",
+                        plan.action, report.vm.vm_id, reason
+                    )
+                    continue
+
+                try:
+                    result = executor.execute(plan, report.vm)
+                    all_results.append(result)
+                except Exception as exc:
+                    logger.error(
+                        "Executor error on %s: %s", report.vm.vm_id, exc
+                    )
+
+        return all_results
+
+    # ------------------------------------------------------------------ #
+    # Full loop
+    # ------------------------------------------------------------------ #
+
+    def run(self) -> AgentRunReport:
+        """
+        Full agent loop: Scan → Analyze → Execute.
+
+        Returns:
+            AgentRunReport with per-VM analysis and execution results.
+        """
+        logger.info(
+            "Agent run starting (dry_run=%s, providers=%d)",
+            self.dry_run, len(self.providers)
+        )
+
+        findings     = self.run_scan()
+        vm_reports   = self.analyze(findings)
+        exec_results = self.execute(vm_reports)
+
+        report = AgentRunReport(
+            vm_reports=vm_reports,
+            execution_results=exec_results,
+            dry_run=self.dry_run,
+        )
+
+        logger.info(
+            "Agent run complete: findings=%d auto_fix=%d approval=%d fixed=%d failed=%d",
+            report.total_findings,
+            report.total_auto_fixable,
+            report.total_needs_approval,
+            report.fixed_count,
+            report.failed_count,
+        )
+
+        return report
+
+    # ------------------------------------------------------------------ #
+    # Internal helpers
+    # ------------------------------------------------------------------ #
+
+    def _provider_for_cloud(self, cloud: str) -> Optional[CloudProvider]:
+        """Return the first provider matching the given cloud name."""
+        cloud_lower = cloud.lower()
+        for p in self.providers:
+            if p.cloud_name.lower() == cloud_lower:
+                return p
+        return None

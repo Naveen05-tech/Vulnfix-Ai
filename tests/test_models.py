@@ -167,9 +167,19 @@ class TestRemediationPlanner:
 
     def test_high_does_not_require_approval(self):
         planner = RemediationPlanner()
-        vuln = self._make_vuln(severity=Severity.HIGH)
+        # Use a non-reboot, non-CRITICAL package so approval is NOT needed
+        vuln = Vulnerability(
+            cloud=Cloud.AWS,
+            vm_id="i-0test",
+            os="ubuntu",
+            cve="CVE-2023-9999",
+            package="libncurses6",        # not in reboot list
+            installed_version="6.3-2",
+            fixed_version="6.3-3",
+            severity=Severity.HIGH,
+        )
         plan = planner.plan(vuln)
-        # PACKAGE_UPDATE is in allowed list; only CRITICAL needs approval
+        # PACKAGE_UPDATE + HIGH + non-reboot-pkg → no approval needed
         assert plan.requires_approval is False
 
     def test_libc6_triggers_reboot_flag(self):
