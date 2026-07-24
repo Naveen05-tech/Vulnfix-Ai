@@ -3,8 +3,12 @@ VulnFix AI — CLI entrypoint.
 
 Usage:
     python app/main.py                  Print system info and registered VMs
-    python app/main.py scan             Run scanner, print findings as JSON
+    python app/main.py scan             Run scanner, print findings as table
+    python app/main.py scan --format json  Output findings as JSON
     python app/main.py analyze          Scan + build remediation plans
+    python app/main.py trivy-check      Verify Trivy binary is installed
+    python app/main.py provision        Provision lab VMs in AWS and GCP
+    python app/main.py teardown         Terminate lab VMs
     python app/main.py --help           Show help
 
 Phase 9 will expose the same operations via a FastAPI REST API.
@@ -118,16 +122,27 @@ def cmd_info(aws: AWSProvider, gcp: GCPProvider) -> None:
 # ---------------------------------------------------------------------------
 
 def cmd_scan(aws: AWSProvider, gcp: GCPProvider, output_format: str) -> None:
-    """Run the scanner and print normalized vulnerability findings."""
+    """Run the Trivy scanner and print normalized vulnerability findings."""
     console.print("\n[bold cyan]>> Running vulnerability scan...[/bold cyan]\n")
 
     scanner = TrivyScanner()
     findings = []
 
+    # Pass the provider to the scanner so it can use SSM/SSH for remote VMs
     for provider in [aws, gcp]:
         for vm in provider.list_vms():
-            vm_findings = scanner.scan(vm=vm)
+            vm_findings = scanner.scan(vm=vm, provider=provider)
             findings.extend(vm_findings)
+
+    # Deduplicate by (vm_id, cve, package) — SSM scans can overlap with stub
+    seen: set[tuple] = set()
+    unique: list = []
+    for f in findings:
+        key = (f.vm_id, f.cve, f.package)
+        if key not in seen:
+            seen.add(key)
+            unique.append(f)
+    findings = unique
 
     if output_format == "json":
         # Machine-readable JSON output
@@ -235,24 +250,55 @@ def cmd_analyze(aws: AWSProvider, gcp: GCPProvider) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Argument parser
+# Subcommand: trivy-check
 # ---------------------------------------------------------------------------
+
+def cmd_trivy_check() -> None:
+    """Verify Trivy is installed and show version info."""
+    scanner = TrivyScanner()
+
+    console.print("\n[bold cyan]>> Trivy Installation Check[/bold cyan]\n")
+
+    if scanner.is_trivy_available():
+        version = scanner.trivy_version()
+        console.print(f"[green][OK][/green] Trivy found: [bold]{scanner.trivy_path}[/bold]")
+        if version:
+            console.print(f"    Version : [cyan]{version}[/cyan]")
+        console.print(f"    Scan target  : [yellow]{scanner.scan_target}[/yellow]")
+        console.print(f"    Offline mode : [yellow]{scanner.offline}[/yellow]")
+        console.print(
+            "\n[dim]Run [bold]python app/main.py scan[/bold] to use real Trivy findings.[/dim]"
+        )
+    else:
+        console.print("[red][!!][/red] Trivy not found on PATH.")
+        console.print("\n  Install options:")
+        console.print("    Windows : [cyan]winget install aquasecurity.trivy[/cyan]")
+        console.print("    Ubuntu  : [cyan]sudo apt install trivy[/cyan]  (after adding repo)")
+        console.print("    Script  : [cyan]curl -sfL https://raw.githubusercontent.com/")
+        console.print("              [cyan]aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin[/cyan]")
+        console.print(
+            "\n[dim]Without Trivy, scan returns [bold]stub findings[/bold] for development.[/dim]"
+        )
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vulnfix",
         description="VulnFix AI — Autonomous Multi-Cloud Vulnerability Remediation",
     )
-    parser.add_argument(
+
+    subparsers = parser.add_subparsers(dest="command")
+
+    scan_p = subparsers.add_parser("scan", help="Run vulnerability scanner")
+    scan_p.add_argument(
         "--format",
         choices=["table", "json"],
         default="table",
-        help="Output format for scan results (default: table)",
+        help="Output format (default: table)",
     )
 
-    subparsers = parser.add_subparsers(dest="command")
-    subparsers.add_parser("scan",     help="Run vulnerability scanner")
-    subparsers.add_parser("analyze",  help="Scan + build remediation plans")
+    subparsers.add_parser("analyze",     help="Scan + build remediation plans")
+    subparsers.add_parser("trivy-check", help="Verify Trivy binary is installed and show version")
 
     prov = subparsers.add_parser("provision", help="Provision lab VMs in AWS and GCP")
     prov.add_argument("--aws-only",  action="store_true", help="Only provision AWS VM")
@@ -274,6 +320,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+
+    if args.command == "trivy-check":
+        cmd_trivy_check()
+        return 0
 
     if args.command == "provision":
         # Delegate to infra/provision.py
@@ -299,7 +349,7 @@ def main() -> int:
     aws, gcp = build_providers()
 
     if args.command == "scan":
-        cmd_scan(aws, gcp, output_format=args.format)
+        cmd_scan(aws, gcp, output_format=getattr(args, "format", "table"))
     elif args.command == "analyze":
         cmd_analyze(aws, gcp)
     else:
