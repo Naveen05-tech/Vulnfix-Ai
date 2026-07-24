@@ -211,19 +211,23 @@ def cmd_scan(aws: AWSProvider, gcp: GCPProvider, output_format: str) -> None:
 def cmd_analyze(
     aws: AWSProvider,
     gcp: GCPProvider,
-    execute:     bool = False,
-    report_dir:  str  = "reports",
-    use_llm:     bool = False,
-    policy_file: str  = "",
-    env_tier:    str  = "",
+    execute:       bool = False,
+    report_dir:    str  = "reports",
+    use_llm:       bool = False,
+    policy_file:   str  = "",
+    env_tier:      str  = "",
+    auto_rollback: bool = False,
+    max_retries:   int  = 2,
 ) -> None:
     """Scan + build remediation plans + run policy engine.
 
-    Without --execute: dry-run analysis table only.
-    With    --execute: execute auto-fixable plans -> verify -> rollback -> report.
-    With    --llm:     enrich with Gemini CVE analysis and executive summary.
-    With    --env:     override environment tier (lab/staging/prod).
-    With    --policy-file: load custom policy YAML.
+    Without --execute:       dry-run analysis table only.
+    With    --execute:       execute auto-fixable plans -> verify -> rollback -> report.
+    With    --llm:           enrich with Gemini CVE analysis and executive summary.
+    With    --env:           override environment tier (lab/staging/prod).
+    With    --policy-file:   load custom policy YAML.
+    With    --auto-rollback: automatically rollback failed fixes.
+    With    --max-retries N: number of re-scan retries before rollback (default 2).
     """
     from app.agent.agent import VulnFixAgent
     from app.agent.executor import RemediationExecutor
@@ -390,26 +394,44 @@ def cmd_analyze(
         }.get(res.status, "white")
         console.print(f"  [{color}]{res.status:20s}[/{color}] {label}")
 
-    # --- Phase 3: Verify -----------------------------------------------
-    console.rule("[bold cyan]Verifying Fixes[/bold cyan]")
+    # Phase 8: SnapshotManager shared across all verifiers
+    from app.agent.snapshot_manager import SnapshotManager
+
+    rb_note = " [bold yellow](auto-rollback ON)[/bold yellow]" if auto_rollback else ""
+    retry_note = f" retries={max_retries}" if max_retries != 2 else ""
+    console.rule(f"[bold cyan]Verifying Fixes{rb_note}[/bold cyan]")
+    if auto_rollback or retry_note:
+        console.print(f"  [dim]Rollback: auto={auto_rollback}  max_retries={max_retries}[/dim]\n")
 
     provider_map = {aws.cloud_name: aws, gcp.cloud_name: gcp}
     verify_pairs: list = []
 
     for vm_report in report.vm_reports:
-        cloud_name = vm_report.vm.cloud.lower()
-        provider   = provider_map.get(cloud_name)
-        verifier   = RemediationVerifier(
+        cloud_name   = vm_report.vm.cloud.lower()
+        provider     = provider_map.get(cloud_name)
+        snapshot_mgr = SnapshotManager(provider=provider)
+        verifier     = RemediationVerifier(
             provider=provider,
-            auto_rollback=False,   # never auto-rollback in CLI; human decides
+            snapshot_mgr=snapshot_mgr,
+            auto_rollback=auto_rollback,
+            max_retries=max_retries,
         )
         for res in exec_results:
             vuln = res.plan.vulnerability
             if vuln and vuln.vm_id == vm_report.vm.vm_id:
                 vr = verifier.verify(res, vm_report.vm)
                 verify_pairs.append(vr)
-                icon = "[OK]" if vr.verified else ("[ROLLBACK]" if vr.rolled_back else "[WARN]")
-                console.print(f"  {icon} {vr.summary}")
+                if vr.verified:
+                    icon = "[OK]"
+                elif vr.rolled_back:
+                    rb_strat = ""
+                    if vr.rollback_result:
+                        rb_strat = f" ({vr.rollback_result.strategy_used.value})"
+                    icon = f"[ROLLBACK{rb_strat}]"
+                else:
+                    icon = "[WARN]"
+                retry_info = f" (retries={vr.retry_count})" if vr.retry_count else ""
+                console.print(f"  {icon}{retry_info} {vr.summary}")
 
     # --- Phase 4: Write Report -----------------------------------------
     _write_report(report, verify_pairs, report_dir, dry_run=False)
@@ -527,6 +549,19 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="TIER",
         help="Environment tier override: lab | staging | prod (default: from policy file)",
     )
+    analyze_p.add_argument(
+        "--auto-rollback",
+        action="store_true",
+        default=False,
+        help="Automatically rollback failed fixes (package downgrade -> snapshot restore)",
+    )
+    analyze_p.add_argument(
+        "--max-retries",
+        type=int,
+        default=2,
+        metavar="N",
+        help="Number of re-scan retries before triggering rollback (default: 2)",
+    )
     subparsers.add_parser("trivy-check", help="Verify Trivy binary is installed and show version")
 
     prov = subparsers.add_parser("provision", help="Provision lab VMs in AWS and GCP")
@@ -587,6 +622,8 @@ def main() -> int:
             use_llm=getattr(args, "llm", False),
             policy_file=getattr(args, "policy_file", ""),
             env_tier=getattr(args, "env", ""),
+            auto_rollback=getattr(args, "auto_rollback", False),
+            max_retries=getattr(args, "max_retries", 2),
         )
     else:
         cmd_info(aws, gcp)

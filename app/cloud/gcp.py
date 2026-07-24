@@ -310,11 +310,16 @@ class GCPProvider(CloudProvider):
 
     # --- Backup / snapshot ---
 
-    def create_snapshot(self, vm: VMInfo) -> str:
+    def create_snapshot(
+        self,
+        vm: VMInfo,
+        description: str = "",
+        tags: Optional[dict[str, str]] = None,
+    ) -> str:
         """Create a persistent disk snapshot of the VM's boot disk."""
         if not self._ensure_clients():
             snap_id = f"gcp-snap-stub-{vm.vm_id[-8:]}"
-            logger.debug("GCPProvider: stub create_snapshot → %s", snap_id)
+            logger.debug("GCPProvider: stub create_snapshot -> %s", snap_id)
             return snap_id
 
         try:

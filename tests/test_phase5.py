@@ -120,13 +120,28 @@ class TestVerifierCveResolved:
         assert vr.still_vulnerable is False
 
     def test_snapshot_deleted_after_successful_fix(self):
-        provider = MagicMock()
-        scanner  = MagicMock()
-        scanner.scan.return_value = []
+        """After a successful fix, the SnapshotManager should clean up the snapshot."""
+        from app.agent.snapshot_manager import SnapshotManager, SnapshotRecord
+        from datetime import datetime, timezone
 
-        verifier = RemediationVerifier(scanner=scanner, provider=provider)
+        provider = MagicMock()
+        provider.delete_snapshot.return_value = None
+        scanner  = MagicMock()
+        scanner.scan.return_value = []   # CVE gone
+
+        # Pre-register the snapshot so SnapshotManager can look it up and delete it
+        mgr = SnapshotManager(provider=provider)
+        rec = SnapshotRecord(
+            snapshot_id="snap-abc123", vm_id="i-0test",
+            plan_id="plan-0", cloud="aws",
+        )
+        mgr._registry["snap-abc123"] = rec
+
+        verifier = RemediationVerifier(scanner=scanner, provider=provider,
+                                       snapshot_mgr=mgr, max_retries=0)
         verifier.verify(_fixed_result(), _vm())
 
+        # Snapshot was deleted via SnapshotManager (which calls provider.delete_snapshot)
         provider.delete_snapshot.assert_called_once_with("snap-abc123")
 
     def test_final_status_fixed_when_verified(self):
@@ -166,7 +181,10 @@ class TestVerifierCveStillPresent:
         scanner  = self._still_present_scan()
         provider = MagicMock()
 
-        verifier = RemediationVerifier(scanner=scanner, provider=provider, auto_rollback=False)
+        verifier = RemediationVerifier(
+            scanner=scanner, provider=provider,
+            auto_rollback=False, max_retries=0,
+        )
         vr = verifier.verify(_fixed_result(), _vm())
 
         assert vr.verified is False
@@ -176,38 +194,67 @@ class TestVerifierCveStillPresent:
         scanner  = self._still_present_scan()
         provider = MagicMock()
 
-        verifier = RemediationVerifier(scanner=scanner, provider=provider, auto_rollback=False)
+        verifier = RemediationVerifier(
+            scanner=scanner, provider=provider,
+            auto_rollback=False, max_retries=0,
+        )
         vr = verifier.verify(_fixed_result(), _vm())
 
         provider.rollback.assert_not_called()
         assert vr.rolled_back is False
 
     def test_auto_rollback_triggered_when_enabled(self):
+        """When auto_rollback=True and CVE persists, RollbackEngine.rollback() is called."""
+        from app.agent.rollback_engine import RollbackEngine, RollbackResult, RollbackStrategy
+
         scanner  = self._still_present_scan()
         provider = MagicMock()
         provider.rollback.return_value = True
 
-        verifier = RemediationVerifier(scanner=scanner, provider=provider, auto_rollback=True)
+        rb_engine = MagicMock()
+        rb_engine.rollback.return_value = RollbackResult(
+            success=True, strategy_used=RollbackStrategy.SNAPSHOT_RESTORE
+        )
+
+        verifier = RemediationVerifier(
+            scanner=scanner, provider=provider,
+            rollback_engine=rb_engine,
+            auto_rollback=True, max_retries=0, retry_delay_secs=0,
+        )
         vr = verifier.verify(_fixed_result(), _vm())
 
-        provider.rollback.assert_called_once()
+        rb_engine.rollback.assert_called_once()
         assert vr.rolled_back is True
 
     def test_final_status_failed_when_not_rolled_back(self):
         scanner  = self._still_present_scan()
         provider = MagicMock()
 
-        verifier = RemediationVerifier(scanner=scanner, provider=provider)
+        verifier = RemediationVerifier(
+            scanner=scanner, provider=provider, max_retries=0,
+        )
         vr = verifier.verify(_fixed_result(), _vm())
 
         assert vr.final_status == RemediationStatus.FAILED
 
     def test_final_status_rolled_back_when_rollback_succeeds(self):
+        """When RollbackEngine succeeds, final_status should be ROLLED_BACK."""
+        from app.agent.rollback_engine import RollbackEngine, RollbackResult, RollbackStrategy
+
         scanner  = self._still_present_scan()
         provider = MagicMock()
         provider.rollback.return_value = True
 
-        verifier = RemediationVerifier(scanner=scanner, provider=provider, auto_rollback=True)
+        rb_engine = MagicMock()
+        rb_engine.rollback.return_value = RollbackResult(
+            success=True, strategy_used=RollbackStrategy.SNAPSHOT_RESTORE
+        )
+
+        verifier = RemediationVerifier(
+            scanner=scanner, provider=provider,
+            rollback_engine=rb_engine,
+            auto_rollback=True, max_retries=0, retry_delay_secs=0,
+        )
         vr = verifier.verify(_fixed_result(), _vm())
 
         assert vr.final_status == RemediationStatus.ROLLED_BACK

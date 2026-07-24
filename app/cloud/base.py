@@ -112,9 +112,19 @@ class CloudProvider(ABC):
     # ------------------------------------------------------------------ #
 
     @abstractmethod
-    def create_snapshot(self, vm: VMInfo) -> str:
+    def create_snapshot(
+        self,
+        vm: VMInfo,
+        description: str = "",
+        tags: Optional[dict[str, str]] = None,
+    ) -> str:
         """
         Create an OS-disk snapshot/image before applying a fix.
+
+        Args:
+            vm:          Target VMInfo.
+            description: Human-readable label for the snapshot.
+            tags:        Key/value metadata tags (provider-specific).
 
         Returns:
             Snapshot identifier (provider-specific string).

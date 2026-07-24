@@ -267,11 +267,16 @@ class AWSProvider(CloudProvider):
 
     # --- Backup / snapshot ---
 
-    def create_snapshot(self, vm: VMInfo) -> str:
+    def create_snapshot(
+        self,
+        vm: VMInfo,
+        description: str = "",
+        tags: Optional[dict[str, str]] = None,
+    ) -> str:
         """Create an EBS snapshot of the VM's root volume."""
         if not self._ensure_clients():
             snap_id = f"snap-stub-{vm.vm_id[-8:]}"
-            logger.debug("AWSProvider: stub create_snapshot → %s", snap_id)
+            logger.debug("AWSProvider: stub create_snapshot -> %s", snap_id)
             return snap_id
 
         try:
