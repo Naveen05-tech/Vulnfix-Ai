@@ -1,7 +1,7 @@
 """
-VulnFix AI Agent — Phase 4.
+VulnFix AI Agent — Phase 4/6.
 
-Orchestrates the full Observe → Analyze → Plan → Execute loop.
+Orchestrates the full Observe -> Analyze -> Plan -> Execute loop.
 
 Phase 4 capabilities:
   - Groups findings by VM for ordered per-VM remediation
@@ -11,8 +11,10 @@ Phase 4 capabilities:
   - Returns structured RemediationResult records for reporting
 
 Phase 6 upgrade:
-  - Replace deterministic planner with LLM call (with deterministic fallback)
-  - Add ReAct-style tool use for complex remediations
+  - Optional LlmAdvisor provides per-CVE analysis, mitigation hints,
+    approval-request drafts, and an executive run summary.
+  - LLM is advisory-only: NEVER generates shell commands for execution.
+  - Graceful stub mode when GEMINI_API_KEY is absent.
 
 Phase 8 upgrade:
   - Add post-fix verification (re-scan) and automatic rollback on failure
@@ -49,11 +51,15 @@ class VmAnalysisReport:
     """
     Full analysis for a single VM: findings, plans, and policy decisions.
     Produced by VulnFixAgent.analyze() for one VM.
+
+    Phase 6: llm_insights maps cve -> LLM advisory text (empty if LLM disabled).
     """
     vm: VMInfo
     findings: list[Vulnerability]
     plans: list[tuple[Vulnerability, RemediationPlan, PolicyDecision, str]]
     # ^^ (vulnerability, plan, decision, decision_reason)
+    llm_insights: dict[str, str] = field(default_factory=dict)
+    # ^^ cve_id -> advisory text from LlmAdvisor (empty string if stub/disabled)
 
     @property
     def auto_fixable(self) -> list[tuple[Vulnerability, RemediationPlan]]:
@@ -90,10 +96,13 @@ class AgentRunReport:
     """
     Full run report returned by VulnFixAgent.run().
     Contains one VmAnalysisReport per VM, plus execution results.
+
+    Phase 6: llm_summary holds the executive summary from LlmAdvisor.
     """
     vm_reports: list[VmAnalysisReport] = field(default_factory=list)
     execution_results: list[RemediationResult] = field(default_factory=list)
     dry_run: bool = True
+    llm_summary: str = ""   # Executive summary from LlmAdvisor (empty if disabled)
 
     @property
     def total_findings(self) -> int:
@@ -145,16 +154,18 @@ class VulnFixAgent:
     def __init__(
         self,
         providers: list[CloudProvider],
-        scanner: Optional[TrivyScanner] = None,
-        planner: Optional[RemediationPlanner] = None,
-        validator: Optional[PolicyValidator] = None,
-        dry_run: bool = True,
+        scanner:     Optional[TrivyScanner]           = None,
+        planner:     Optional[RemediationPlanner]     = None,
+        validator:   Optional[PolicyValidator]        = None,
+        llm_advisor  = None,   # Optional[LlmAdvisor] — avoids circular import
+        dry_run:     bool = True,
     ) -> None:
-        self.providers = providers
-        self.scanner   = scanner   or TrivyScanner()
-        self.planner   = planner   or RemediationPlanner()
-        self.validator = validator or PolicyValidator()
-        self.dry_run   = dry_run
+        self.providers   = providers
+        self.scanner     = scanner   or TrivyScanner()
+        self.planner     = planner   or RemediationPlanner()
+        self.validator   = validator or PolicyValidator()
+        self.llm_advisor = llm_advisor   # None means LLM disabled
+        self.dry_run     = dry_run
 
     # ------------------------------------------------------------------ #
     # Scan
@@ -227,10 +238,25 @@ class VulnFixAgent:
                     vm_id, vuln.cve, plan.action, result.decision.value
                 )
 
+            # Phase 6: LLM advisory enrichment (per-CVE insights)
+            llm_insights: dict[str, str] = {}
+            if self.llm_advisor is not None:
+                for vuln, plan, decision, _ in analyzed:
+                    try:
+                        if plan.action == "NO_FIX_AVAILABLE":
+                            resp = self.llm_advisor.suggest_mitigation(vuln)
+                        else:
+                            resp = self.llm_advisor.analyze_cve(vuln)
+                        llm_insights[vuln.cve] = str(resp)
+                    except Exception as exc:
+                        logger.warning("LLM advisory failed for %s: %s", vuln.cve, exc)
+                        llm_insights[vuln.cve] = f"[LLM unavailable: {exc}]"
+
             reports.append(VmAnalysisReport(
                 vm=vm,
                 findings=vm_vulns,
                 plans=analyzed,
+                llm_insights=llm_insights,
             ))
 
         return reports
@@ -318,6 +344,27 @@ class VulnFixAgent:
             execution_results=exec_results,
             dry_run=self.dry_run,
         )
+
+        # Phase 6: LLM executive summary
+        if self.llm_advisor is not None:
+            try:
+                stats = {
+                    "total":   report.total_findings,
+                    "vms":     len(vm_reports),
+                    "auto":    report.total_auto_fixable,
+                    "approval": report.total_needs_approval,
+                    "no_fix":  report.total_no_fix,
+                    "fixed":   report.fixed_count,
+                    "failed":  report.failed_count,
+                    "rolled_back": 0,
+                    "overall_status": "DRY_RUN" if self.dry_run else "LIVE",
+                    "dry_run": self.dry_run,
+                }
+                summary_resp    = self.llm_advisor.summarize_report(stats)
+                report.llm_summary = str(summary_resp)
+            except Exception as exc:
+                logger.warning("LLM summary failed: %s", exc)
+                report.llm_summary = f"[LLM summary unavailable: {exc}]"
 
         logger.info(
             "Agent run complete: findings=%d auto_fix=%d approval=%d fixed=%d failed=%d",

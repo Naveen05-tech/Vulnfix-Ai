@@ -213,23 +213,32 @@ def cmd_analyze(
     gcp: GCPProvider,
     execute: bool = False,
     report_dir: str = "reports",
+    use_llm: bool = False,
 ) -> None:
     """Scan + build remediation plans + run policy engine.
 
     Without --execute: dry-run analysis table only.
-    With    --execute: execute auto-fixable plans → verify → rollback → report.
+    With    --execute: execute auto-fixable plans -> verify -> rollback -> report.
+    With    --llm:     enrich with Gemini CVE analysis and executive summary.
     """
     from app.agent.agent import VulnFixAgent
     from app.agent.executor import RemediationExecutor
     from app.agent.verifier import RemediationVerifier
     from app.agent.validator import PolicyDecision
+    from app.agent.llm_advisor import LlmAdvisor
     from app.reports.report import ReportGenerator, ReportFormat
 
     mode_label = "[bold red]LIVE EXECUTION[/bold red]" if execute else "[bold cyan]DRY-RUN[/bold cyan]"
-    console.print(f"\n[bold cyan]>> Running analysis ({mode_label}[bold cyan])...[/bold cyan]\n")
+    llm_label  = " + [magenta]LLM[/magenta]" if use_llm else ""
+    console.print(f"\n[bold cyan]>> Running analysis ({mode_label}{llm_label}[bold cyan])...[/bold cyan]\n")
 
     # --- Phase 1: Scan + Plan + Policy ---------------------------------
-    agent    = VulnFixAgent(providers=[aws, gcp], dry_run=not execute)
+    advisor = LlmAdvisor() if use_llm else None
+    if use_llm and advisor:
+        stub_note = " (STUB - add GEMINI_API_KEY for real responses)" if advisor.is_stub else ""
+        console.print(f"  [magenta]LLM advisor[/magenta]: {advisor.model_name}{stub_note}\n")
+
+    agent    = VulnFixAgent(providers=[aws, gcp], llm_advisor=advisor, dry_run=not execute)
     report   = agent.run()
 
     dec_colors = {
@@ -286,6 +295,19 @@ def cmd_analyze(
 
         console.print(table)
 
+        # Phase 6: LLM insights panel (one per CVE that has advice)
+        if vm_report.llm_insights:
+            console.print("  [magenta bold]LLM Advisory:[/magenta bold]")
+            for cve, insight in vm_report.llm_insights.items():
+                # Print first 4 lines; strip non-ASCII for Windows cp1252 safety
+                preview_lines = insight.strip().splitlines()[:4]
+                preview = "\n    ".join(
+                    line.encode("ascii", errors="replace").decode("ascii")
+                    for line in preview_lines
+                )
+                console.print(f"  [dim]{cve}:[/dim]\n    [italic]{preview}[/italic]")
+            console.print()
+
         auto_n   = len(vm_report.auto_fixable)
         gate_n   = len(vm_report.needs_approval)
         no_fix_n = len(vm_report.no_fix)
@@ -303,6 +325,14 @@ def cmd_analyze(
         f"  Need approval  : [yellow]{report.total_needs_approval}[/yellow]\n"
         f"  No fix         : [dim]{report.total_no_fix}[/dim]\n"
     )
+
+    # Phase 6: LLM executive summary
+    if report.llm_summary:
+        console.rule("[magenta]AI Executive Summary[/magenta]")
+        for line in report.llm_summary.strip().splitlines():
+            safe = line.encode("ascii", errors="replace").decode("ascii")
+            console.print(f"  [italic]{safe}[/italic]")
+        console.print()
 
     if not execute:
         console.print(
@@ -394,11 +424,6 @@ def _write_report(
 # Subcommand: trivy-check
 # ---------------------------------------------------------------------------
 
-
-# ---------------------------------------------------------------------------
-# Subcommand: trivy-check
-# ---------------------------------------------------------------------------
-
 def cmd_trivy_check() -> None:
     """Verify Trivy is installed and show version info."""
     scanner = TrivyScanner()
@@ -449,6 +474,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Execute auto-fixable plans, verify fixes, write report (default: dry-run only)",
+    )
+    analyze_p.add_argument(
+        "--llm",
+        action="store_true",
+        default=False,
+        help="Enable Gemini LLM advisory (CVE analysis, mitigations, executive summary)",
     )
     analyze_p.add_argument(
         "--report-dir",
@@ -512,6 +543,7 @@ def main() -> int:
             aws, gcp,
             execute=getattr(args, "execute", False),
             report_dir=getattr(args, "report_dir", "reports"),
+            use_llm=getattr(args, "llm", False),
         )
     else:
         cmd_info(aws, gcp)

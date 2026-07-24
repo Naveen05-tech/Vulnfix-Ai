@@ -15,9 +15,10 @@ google-cloud-compute>=1.19,<2.0    # GCP Compute Engine
 google-cloud-os-config>=1.17,<2.0  # GCP VM Manager (OS Config API)
 google-auth>=2.29,<3.0             # GCP authentication
 
+# ── Phase 6: LLM ──────────────────────────────────────────────────────────────
+google-generativeai>=0.8,<1.0   # Gemini advisory integration
+
 # ── Future phases (commented out until needed) ────────────────────────────────
-# openai>=1.0                 # Phase 6   — LLM integration
-# anthropic>=0.25             # Phase 6   — Alternative LLM
 # fastapi>=0.111              # Phase 9   — REST API
 # uvicorn[standard]>=0.29     # Phase 9   — ASGI server
 # sqlalchemy>=2.0             # Phase 9   — ORM
