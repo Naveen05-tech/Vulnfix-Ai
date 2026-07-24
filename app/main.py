@@ -211,34 +211,62 @@ def cmd_scan(aws: AWSProvider, gcp: GCPProvider, output_format: str) -> None:
 def cmd_analyze(
     aws: AWSProvider,
     gcp: GCPProvider,
-    execute: bool = False,
-    report_dir: str = "reports",
-    use_llm: bool = False,
+    execute:     bool = False,
+    report_dir:  str  = "reports",
+    use_llm:     bool = False,
+    policy_file: str  = "",
+    env_tier:    str  = "",
 ) -> None:
     """Scan + build remediation plans + run policy engine.
 
     Without --execute: dry-run analysis table only.
     With    --execute: execute auto-fixable plans -> verify -> rollback -> report.
     With    --llm:     enrich with Gemini CVE analysis and executive summary.
+    With    --env:     override environment tier (lab/staging/prod).
+    With    --policy-file: load custom policy YAML.
     """
     from app.agent.agent import VulnFixAgent
     from app.agent.executor import RemediationExecutor
     from app.agent.verifier import RemediationVerifier
     from app.agent.validator import PolicyDecision
     from app.agent.llm_advisor import LlmAdvisor
+    from app.agent.policy_config import PolicyConfig
     from app.reports.report import ReportGenerator, ReportFormat
 
     mode_label = "[bold red]LIVE EXECUTION[/bold red]" if execute else "[bold cyan]DRY-RUN[/bold cyan]"
     llm_label  = " + [magenta]LLM[/magenta]" if use_llm else ""
     console.print(f"\n[bold cyan]>> Running analysis ({mode_label}{llm_label}[bold cyan])...[/bold cyan]\n")
 
-    # --- Phase 1: Scan + Plan + Policy ---------------------------------
+    # --- Phase 7: Load policy config -----------------------------------
+    try:
+        policy = PolicyConfig.load(
+            path=policy_file or None,
+            env_tier=env_tier or None,
+        )
+        tier_color = {"lab": "green", "staging": "yellow", "prod": "red"}.get(policy.env_tier, "white")
+        console.print(
+            f"  [bold]Policy:[/bold]  tier=[{tier_color}]{policy.env_tier.upper()}[/{tier_color}]  "
+            f"source=[dim]{policy.source_path}[/dim]  "
+            f"rules=actions:{len(policy.action_rules)} "
+            f"pkgs:{len(policy.package_rules)} "
+            f"cves:{len(policy.cve_rules)}\n"
+        )
+    except Exception as exc:
+        console.print(f"[red][WARN] Policy load failed ({exc}) — using built-in defaults.[/red]\n")
+        policy = PolicyConfig.load()  # built-in defaults
+
+    # --- Phase 6: LLM advisor ------------------------------------------
     advisor = LlmAdvisor() if use_llm else None
     if use_llm and advisor:
         stub_note = " (STUB - add GEMINI_API_KEY for real responses)" if advisor.is_stub else ""
         console.print(f"  [magenta]LLM advisor[/magenta]: {advisor.model_name}{stub_note}\n")
 
-    agent    = VulnFixAgent(providers=[aws, gcp], llm_advisor=advisor, dry_run=not execute)
+    agent    = VulnFixAgent(
+        providers=[aws, gcp],
+        policy_config=policy,
+        llm_advisor=advisor,
+        dry_run=not execute,
+    )
     report   = agent.run()
 
     dec_colors = {
@@ -486,6 +514,19 @@ def build_parser() -> argparse.ArgumentParser:
         default="reports",
         help="Directory to write the remediation report (default: reports/)",
     )
+    analyze_p.add_argument(
+        "--policy-file",
+        default="",
+        metavar="FILE",
+        help="Path to a custom policy YAML file (default: auto-detect .vulnfix-policy.yaml)",
+    )
+    analyze_p.add_argument(
+        "--env",
+        default="",
+        choices=["", "lab", "staging", "prod"],
+        metavar="TIER",
+        help="Environment tier override: lab | staging | prod (default: from policy file)",
+    )
     subparsers.add_parser("trivy-check", help="Verify Trivy binary is installed and show version")
 
     prov = subparsers.add_parser("provision", help="Provision lab VMs in AWS and GCP")
@@ -544,6 +585,8 @@ def main() -> int:
             execute=getattr(args, "execute", False),
             report_dir=getattr(args, "report_dir", "reports"),
             use_llm=getattr(args, "llm", False),
+            policy_file=getattr(args, "policy_file", ""),
+            env_tier=getattr(args, "env", ""),
         )
     else:
         cmd_info(aws, gcp)

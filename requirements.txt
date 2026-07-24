@@ -18,6 +18,9 @@ google-auth>=2.29,<3.0             # GCP authentication
 # ── Phase 6: LLM ──────────────────────────────────────────────────────────────
 google-generativeai>=0.8,<1.0   # Gemini advisory integration
 
+# ── Phase 7: Policy ───────────────────────────────────────────────────────────
+pyyaml>=6.0,<7.0               # YAML policy config loading
+
 # ── Future phases (commented out until needed) ────────────────────────────────
 # fastapi>=0.111              # Phase 9   — REST API
 # uvicorn[standard]>=0.29     # Phase 9   — ASGI server

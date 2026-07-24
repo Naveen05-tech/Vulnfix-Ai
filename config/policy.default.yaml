@@ -1,0 +1,153 @@
+# VulnFix AI — Default Policy Configuration
+# ============================================
+# Copy this file to .vulnfix-policy.yaml in your project root and customise.
+# The agent loads policy from (in priority order):
+#   1. Path given via --policy-file CLI flag
+#   2. .vulnfix-policy.yaml in current directory
+#   3. This built-in default
+#
+# All lists are additive — you cannot remove built-in DENY rules via YAML,
+# only add stricter ones.
+
+# ---------------------------------------------------------------------------
+# version: must be "1" (future schema migrations will bump this)
+# ---------------------------------------------------------------------------
+version: "1"
+
+# ---------------------------------------------------------------------------
+# environment_tier: lab | staging | prod
+# Overridden by --env CLI flag at runtime.
+#
+# lab     - permissive; auto-fixes allowed; no maintenance window required
+# staging - moderate; CRITICAL CVEs gate to approval; windows enforced
+# prod    - strict;   ALL fixes require approval; windows enforced
+# ---------------------------------------------------------------------------
+environment_tier: lab
+
+# ---------------------------------------------------------------------------
+# cvss_auto_fix_max: float (0.0–10.0)
+# Plans with CVSS score ABOVE this threshold require approval even if the
+# action would normally be auto-allowed.
+# Set to 10.0 to disable (allow everything regardless of score).
+# ---------------------------------------------------------------------------
+cvss_auto_fix_max:
+  lab:     10.0   # all scores auto-fixable in lab
+  staging:  7.9   # CRITICAL (>=8.0) gates in staging
+  prod:     0.0   # all scores require approval in prod
+
+# ---------------------------------------------------------------------------
+# maintenance_windows: list of allowed execution windows (UTC)
+# Only enforced in staging and prod tiers.
+# Format: { days: [mon..sun], start_hour: int, end_hour: int }
+#
+# Example: execute only on weekends 02:00–06:00 UTC and weekday nights
+# ---------------------------------------------------------------------------
+maintenance_windows:
+  - days: [sat, sun]
+    start_hour: 0
+    end_hour: 23
+  - days: [mon, tue, wed, thu, fri]
+    start_hour: 2
+    end_hour: 5
+
+# ---------------------------------------------------------------------------
+# action_rules: fine-grained control per action type
+# Each rule: { action, decision, reason, min_tier }
+#
+# decision: ALLOW | REQUIRE_APPROVAL | DENY
+# min_tier: lab | staging | prod
+#   means "apply this rule ONLY when env >= min_tier"
+# ---------------------------------------------------------------------------
+action_rules:
+  - action: PACKAGE_UPDATE
+    decision: ALLOW
+    reason: "Package updates are safe to auto-apply in lab/staging."
+    min_tier: lab
+
+  - action: PACKAGE_UPDATE
+    decision: REQUIRE_APPROVAL
+    reason: "Package updates require approval in production."
+    min_tier: prod
+
+  - action: SERVICE_RESTART
+    decision: REQUIRE_APPROVAL
+    reason: "Service restarts cause brief downtime — human approval required."
+    min_tier: lab
+
+  - action: VM_REBOOT
+    decision: REQUIRE_APPROVAL
+    reason: "VM reboots require scheduled maintenance window approval."
+    min_tier: lab
+
+  - action: CONFIG_CHANGE
+    decision: REQUIRE_APPROVAL
+    reason: "Config changes must be reviewed before application."
+    min_tier: lab
+
+  - action: SHELL_EXEC
+    decision: DENY
+    reason: "Arbitrary shell execution is unconditionally blocked by policy."
+    min_tier: lab
+
+  - action: USER_MODIFY
+    decision: DENY
+    reason: "User account modification is blocked — use IAM tooling."
+    min_tier: lab
+
+  - action: FIREWALL_MODIFY
+    decision: DENY
+    reason: "Firewall changes must be made via infrastructure-as-code only."
+    min_tier: lab
+
+  - action: UNKNOWN
+    decision: DENY
+    reason: "Unknown actions are denied by default (fail-safe)."
+    min_tier: lab
+
+# ---------------------------------------------------------------------------
+# package_rules: per-package overrides (highest priority after action DENY)
+# Each rule: { package, decision, reason }
+# Supports glob patterns: "lib*" matches libssl, libncurses, etc.
+# ---------------------------------------------------------------------------
+package_rules:
+  # Example: always gate kernel updates regardless of action or CVSS
+  - package: "linux-image*"
+    decision: REQUIRE_APPROVAL
+    reason: "Kernel updates require a maintenance window and approval."
+
+  - package: "libc*"
+    decision: REQUIRE_APPROVAL
+    reason: "Core libc updates require careful staging — auto-approval blocked."
+
+# ---------------------------------------------------------------------------
+# cve_rules: per-CVE overrides (highest priority of all rules)
+# Useful for known-safe or known-dangerous CVEs.
+# ---------------------------------------------------------------------------
+cve_rules: []
+  # Examples:
+  # - cve: CVE-2021-44228   # Log4Shell
+  #   decision: REQUIRE_APPROVAL
+  #   reason: "Log4Shell — manual remediation verification required."
+  #
+  # - cve: CVE-2023-0001
+  #   decision: ALLOW
+  #   reason: "Known-safe patch, pre-approved by security team."
+
+# ---------------------------------------------------------------------------
+# severity_rules: escalate decision based on Trivy severity
+# ---------------------------------------------------------------------------
+severity_rules:
+  - severity: CRITICAL
+    decision: REQUIRE_APPROVAL
+    reason: "CRITICAL severity CVEs require human review before patching."
+    min_tier: staging
+
+  - severity: CRITICAL
+    decision: REQUIRE_APPROVAL
+    reason: "CRITICAL severity CVEs always require approval in prod."
+    min_tier: prod
+
+  - severity: HIGH
+    decision: REQUIRE_APPROVAL
+    reason: "HIGH severity CVEs require approval in prod."
+    min_tier: prod

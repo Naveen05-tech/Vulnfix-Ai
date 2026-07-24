@@ -153,18 +153,25 @@ class VulnFixAgent:
 
     def __init__(
         self,
-        providers: list[CloudProvider],
-        scanner:     Optional[TrivyScanner]           = None,
-        planner:     Optional[RemediationPlanner]     = None,
-        validator:   Optional[PolicyValidator]        = None,
-        llm_advisor  = None,   # Optional[LlmAdvisor] — avoids circular import
-        dry_run:     bool = True,
+        providers:     list[CloudProvider],
+        scanner:       Optional[TrivyScanner]       = None,
+        planner:       Optional[RemediationPlanner] = None,
+        validator:     Optional[PolicyValidator]    = None,
+        policy_config  = None,   # Optional[PolicyConfig] — builds validator when given
+        llm_advisor    = None,   # Optional[LlmAdvisor]
+        dry_run:       bool = True,
     ) -> None:
+        from app.agent.policy_config import PolicyConfig  # local import avoids circular
         self.providers   = providers
-        self.scanner     = scanner   or TrivyScanner()
-        self.planner     = planner   or RemediationPlanner()
-        self.validator   = validator or PolicyValidator()
-        self.llm_advisor = llm_advisor   # None means LLM disabled
+        self.scanner     = scanner or TrivyScanner()
+        self.planner     = planner or RemediationPlanner()
+        if validator is not None:
+            self.validator = validator
+        elif policy_config is not None:
+            self.validator = PolicyValidator(policy=policy_config)
+        else:
+            self.validator = PolicyValidator()
+        self.llm_advisor = llm_advisor
         self.dry_run     = dry_run
 
     # ------------------------------------------------------------------ #
@@ -231,11 +238,14 @@ class VulnFixAgent:
 
             analyzed: list[tuple[Vulnerability, RemediationPlan, PolicyDecision, str]] = []
             for vuln, plan in plan_pairs:
-                result = self.validator.validate(plan)
+                result = self.validator.validate(plan, vuln=vuln)   # Phase 7: pass vuln
                 analyzed.append((vuln, plan, result.decision, result.reason))
                 logger.debug(
-                    "vm=%s cve=%s action=%s decision=%s",
-                    vm_id, vuln.cve, plan.action, result.decision.value
+                    "vm=%s cve=%s action=%s decision=%s layer=%s tier=%s",
+                    vm_id, vuln.cve, plan.action,
+                    result.decision.value,
+                    getattr(result, "layer", "-"),
+                    getattr(result, "env_tier", "-"),
                 )
 
             # Phase 6: LLM advisory enrichment (per-CVE insights)
