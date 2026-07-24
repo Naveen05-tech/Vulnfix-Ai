@@ -3,18 +3,19 @@ pydantic>=2.0,<3.0          # Data validation and settings management
 python-dotenv>=1.0,<2.0     # .env file loading
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
-# argparse is part of the stdlib — no extra dep needed.
-# rich is added now for pretty terminal output.
-rich>=13.0,<14.0
+rich>=13.0,<14.0            # Pretty terminal output
 
 # ── Testing ───────────────────────────────────────────────────────────────────
 pytest>=8.0,<9.0
 pytest-cov>=5.0,<6.0
 
+# ── Phase 2: Cloud SDKs ───────────────────────────────────────────────────────
+boto3==1.43.53                     # AWS SDK
+google-cloud-compute>=1.19,<2.0    # GCP Compute Engine
+google-cloud-os-config>=1.17,<2.0  # GCP VM Manager (OS Config API)
+google-auth>=2.29,<3.0             # GCP authentication
+
 # ── Future phases (commented out until needed) ────────────────────────────────
-# boto3>=1.34                 # Phase 2/5 — AWS SDK
-# google-cloud-compute>=1.14  # Phase 2/5 — GCP Compute SDK
-# google-cloud-osconfig>=1.17 # Phase 5   — GCP VM Manager
 # openai>=1.0                 # Phase 6   — LLM integration
 # anthropic>=0.25             # Phase 6   — Alternative LLM
 # fastapi>=0.111              # Phase 9   — REST API

@@ -1,0 +1,39 @@
+# GCP IAM Roles for vulnfix-agent service account
+#
+# Bind each role with:
+#   gcloud projects add-iam-policy-binding PROJECT_ID \
+#     --member="serviceAccount:vulnfix-agent@PROJECT_ID.iam.gserviceaccount.com" \
+#     --role="ROLE"
+#
+# Or use the setup section in infra/provision.py which does this automatically.
+
+# ── Required roles ─────────────────────────────────────────────────────────────
+
+roles/compute.instanceAdmin.v1
+# Grants: create/list/stop/delete GCE instances, create disk snapshots,
+# set instance metadata, manage disks. Scoped to project.
+
+roles/iam.serviceAccountUser
+# Grants: attach this service account to GCE instances.
+# Required by compute.instances.create when specifying a service account.
+
+roles/osconfig.patchJobExecutor
+# Grants: execute OS Config patch jobs (one-time package updates).
+# Used in Phase 5 for agentless command execution on GCE VMs.
+# Replaces the need for open SSH ports.
+
+roles/iap.tunnelResourceAccessor
+# Grants: establish IAP TCP tunnels.
+# Required for `gcloud compute ssh --tunnel-through-iap` (no public IP needed).
+# Source IP range: 35.235.240.0/20
+
+roles/logging.logWriter
+# Grants: write structured audit logs to Cloud Logging.
+# Best practice for all service accounts performing automated operations.
+
+# ── Optional (Phase 8 — rollback) ─────────────────────────────────────────────
+
+# roles/compute.storageAdmin
+# Grants: full snapshot management (create/delete/list).
+# Only needed if phases 4-8 require disk restores.
+# More permissive than needed for Phase 2 — add only when required.

@@ -63,10 +63,10 @@ def build_providers() -> tuple:
     """Instantiate cloud provider adapters from environment variables."""
     aws_region = os.getenv("AWS_REGION", "us-east-1")
     gcp_project = os.getenv("GCP_PROJECT_ID", "stub-project")
-    gcp_region = os.getenv("GCP_REGION", "us-central1")
+    gcp_zone    = os.getenv("GCP_ZONE", "us-central1-a")
 
     aws = AWSProvider(region=aws_region)
-    gcp = GCPProvider(project_id=gcp_project, region=gcp_region)
+    gcp = GCPProvider(project_id=gcp_project, zone=gcp_zone)
     return aws, gcp
 
 
@@ -251,8 +251,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     subparsers = parser.add_subparsers(dest="command")
-    subparsers.add_parser("scan", help="Run vulnerability scanner")
-    subparsers.add_parser("analyze", help="Scan + build remediation plans")
+    subparsers.add_parser("scan",     help="Run vulnerability scanner")
+    subparsers.add_parser("analyze",  help="Scan + build remediation plans")
+
+    prov = subparsers.add_parser("provision", help="Provision lab VMs in AWS and GCP")
+    prov.add_argument("--aws-only",  action="store_true", help="Only provision AWS VM")
+    prov.add_argument("--gcp-only",  action="store_true", help="Only provision GCP VM")
+    prov.add_argument("--dry-run",   action="store_true", help="Plan only, no real resources")
+
+    td = subparsers.add_parser("teardown", help="Terminate lab VMs")
+    td.add_argument("--aws-only",  action="store_true")
+    td.add_argument("--gcp-only",  action="store_true")
+    td.add_argument("--confirm",   action="store_true", help="Skip confirmation prompt")
 
     return parser
 
@@ -264,6 +274,27 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+
+    if args.command == "provision":
+        # Delegate to infra/provision.py
+        import importlib.util, pathlib
+        spec = importlib.util.spec_from_file_location(
+            "provision",
+            pathlib.Path(__file__).resolve().parent.parent / "infra" / "provision.py",
+        )
+        mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        return mod.main()
+
+    if args.command == "teardown":
+        import importlib.util, pathlib
+        spec = importlib.util.spec_from_file_location(
+            "teardown",
+            pathlib.Path(__file__).resolve().parent.parent / "infra" / "teardown.py",
+        )
+        mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        return mod.main()
 
     aws, gcp = build_providers()
 
