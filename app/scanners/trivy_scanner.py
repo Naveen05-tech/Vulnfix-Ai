@@ -293,10 +293,11 @@ trivy fs / \
     --format json \
     --quiet \
     --no-progress \
-    --skip-db-update \
     --output /tmp/trivy_results.json \
     || true
-cat /tmp/trivy_results.json
+if [ -f /tmp/trivy_results.json ]; then
+    cat /tmp/trivy_results.json
+fi
 """
 
     def __init__(

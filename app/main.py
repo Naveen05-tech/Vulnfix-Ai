@@ -451,11 +451,14 @@ def cmd_analyze(
     _write_report(report, verify_pairs, report_dir, dry_run=False)
 
     # Phase 9: determine status from report counts
+    failed_n = report.failed_count
+    fixed_n = report.fixed_count
+
     if report.total_findings == 0 or report.total_auto_fixable == 0:
         status = "DRY_RUN"
-    elif report.total_failed > 0 and report.total_fixed == 0:
+    elif failed_n > 0 and fixed_n == 0:
         status = "FAIL"
-    elif report.total_failed > 0:
+    elif failed_n > 0:
         status = "PARTIAL"
     else:
         status = "PASS"
@@ -463,9 +466,8 @@ def cmd_analyze(
     if ci_summary:
         console.print(
             f"[bold]CI SUMMARY[/bold] status={status} "
-            f"fixed={report.total_auto_fixable} "
-            f"failed={report.total_failed} "
-            f"rolled_back={report.total_rolled_back}"
+            f"fixed={fixed_n} "
+            f"failed={failed_n}"
         )
     return status
 
@@ -729,8 +731,8 @@ def main() -> int:
         return 0
 
     if args.command == "provision":
-        # Delegate to infra/provision.py
         import importlib.util, pathlib
+        sys.argv = [sys.argv[0]] + sys.argv[2:]
         spec = importlib.util.spec_from_file_location(
             "provision",
             pathlib.Path(__file__).resolve().parent.parent / "infra" / "provision.py",
@@ -741,6 +743,7 @@ def main() -> int:
 
     if args.command == "teardown":
         import importlib.util, pathlib
+        sys.argv = [sys.argv[0]] + sys.argv[2:]
         spec = importlib.util.spec_from_file_location(
             "teardown",
             pathlib.Path(__file__).resolve().parent.parent / "infra" / "teardown.py",

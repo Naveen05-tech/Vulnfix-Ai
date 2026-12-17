@@ -1,0 +1,18 @@
+# VulnFix AI — Custom Policy Override
+# Pre-approves package updates and CVEs for lab environment testing.
+
+version: "1"
+environment_tier: lab
+
+cve_rules:
+  - cve: CVE-2023-38408
+    decision: ALLOW
+    reason: "Pre-approved openssh-client patch for lab EC2 instance."
+  - cve: CVE-2023-0464
+    decision: ALLOW
+    reason: "Pre-approved openssl patch for lab EC2 instance."
+
+package_rules:
+  - package: "*"
+    decision: ALLOW
+    reason: "Auto-approve all package updates for lab testing."
